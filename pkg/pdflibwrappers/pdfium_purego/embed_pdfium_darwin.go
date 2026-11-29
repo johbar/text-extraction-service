@@ -1,4 +1,4 @@
-//go:build embed_pdfium
+//go:build embed_pdfium && !static
 
 package pdfium_purego
 

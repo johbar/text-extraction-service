@@ -1,3 +1,5 @@
+//go:build !static
+
 // Package pdfium_purego loads the PDFium shared library and exposes some functions needed for text extraction.
 package pdfium_purego
 

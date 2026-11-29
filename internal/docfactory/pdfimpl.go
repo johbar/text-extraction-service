@@ -1,3 +1,5 @@
+//go:build !static
+
 package docfactory
 
 import (
@@ -10,6 +12,7 @@ import (
 	"github.com/johbar/text-extraction-service/v4/internal/cache"
 	"github.com/johbar/text-extraction-service/v4/pkg/pdflibwrappers"
 	mupdf "github.com/johbar/text-extraction-service/v4/pkg/pdflibwrappers/mupdf_purego"
+	"github.com/johbar/text-extraction-service/v4/pkg/pdflibwrappers/pdf"
 	pdfium "github.com/johbar/text-extraction-service/v4/pkg/pdflibwrappers/pdfium_purego"
 	"github.com/johbar/text-extraction-service/v4/pkg/pdflibwrappers/pdftextextractor"
 	poppler "github.com/johbar/text-extraction-service/v4/pkg/pdflibwrappers/poppler_purego"
@@ -52,6 +55,12 @@ func (df *DocFactory) loadPdfLib(libName, libPath string) error {
 			}
 		}
 		return err
+	case "pdfcpu":
+		df.pdfImpl = pdfImplementation{LibShort: "pdfcpu",
+			LibDescription: "pdfcpu-based Go implementation",
+			LibPath:        "n/a",
+		}
+		return nil
 	default:
 		df.pdfImpl = pdfImplementation{LibShort: "native",
 			LibDescription: "Experimental pure Go implementation",
@@ -116,8 +125,10 @@ func (df *DocFactory) NewPdfFromBytes(data []byte, origin string) (doc cache.Doc
 		return poppler.Load(data)
 	case "mupdf":
 		return mupdf.Load(data)
-	default:
+	case "pdfcpu":
 		return pdftextextractor.Load(data)
+	default:
+		return pdf.Load(data)
 	}
 }
 
@@ -136,10 +147,11 @@ func (df *DocFactory) NewPdfFromPath(path, origin string) (doc cache.Document, e
 		return poppler.Open(path)
 	case "mupdf":
 		return mupdf.Open(path)
-	default:
+	case "pdfcpu":
 		return pdftextextractor.Open(path)
+	default:
+		return pdf.Open(path)
 	}
-
 }
 
 func (df *DocFactory) PdfImpl() pdfImplementation {

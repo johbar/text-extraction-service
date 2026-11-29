@@ -1,7 +1,10 @@
+//go:build !static
+
 /*
 Package poppler_purego loads the GLib interface library of the Poppler PDF library.
 It exposes only some basic functions needed for extracting text and metadata from documents.
 */
+
 package poppler_purego
 
 import (

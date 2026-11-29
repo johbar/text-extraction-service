@@ -20,7 +20,7 @@ Apache [Tika](https://tika.apache.org/) and [Kreuzberg](https://kreuzberg.dev/) 
   - DOCX and PPTX
   - legacy MS Word (.doc) and PowerPoint (.ppt) files
   - RTF
-- Pure Go PDF Engine
+- Two Pure Go PDF Engine
 - Additional Support for three mature runtime-pluggable C/C++ PDF engines
     - Google Chromium's [PDFium](https://pdfium.googlesource.com/pdfium/)
     - Free Desktops [Poppler](https://poppler.freedesktop.org/)
@@ -310,7 +310,7 @@ Configuration happens through environment variables only.
 | `TES_NATS_CONNECT_RETRIES`            | Number of times a connection to an external NATS server/cluster and to JetStream is being tried. Default: `10`                                                                                 |
 | `TES_HOST_PORT`                       | Listen address of HTTP server. Default: `:8080` (same as `0.0.0.0:8080`)                                                                                                                       |
 | `TES_NO_HTTP`                         | If `true` and `TES_EXPOSE_NATS` is `true`, too, no HTTP server is started                                                                                                                      |
-| `TES_PDF_LIB_NAME`                    | Name of the PDF implementation to load; options: `pdfium` (default), `poppler`, `mupdf`, `native` (or anthing else)                                                                            |
+| `TES_PDF_LIB_NAME`                    | Name of the PDF implementation to load; options: `pdfium` (default), `poppler`, `mupdf`, `pdfcpu`, `native`                                                                                    |
 | `TES_PDF_LIB_PATH`                    | Path or basename of the shared lib (`.so`, `.dylib`, `.dll`); if empty some default names and paths are tried                                                                                  |
 | `TES_REMOVE_NEWLINES`                 | If true, extracted text will be compacted by replacing newlines with whitespace. Default: `true`                                                                                               |
 | `TES_FORK_THRESHOLD`                  | Maximum content length (size in bytes) of a file that is being converted in-process rather than by a subprocess in fork-exec style. Choose a negative value to disable forking. Default: 2 MiB |

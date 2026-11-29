@@ -1,3 +1,4 @@
+//go:build !static
 // Package mupdf_purego loads the mupdf shard library and exposes some functions needed for text extraction.
 package mupdf_purego
 

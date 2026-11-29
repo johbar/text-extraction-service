@@ -1,0 +1,405 @@
+package pdf
+
+import (
+	"strings"
+	"testing"
+)
+
+// ─── spansToString ordering ───────────────────────────────────────────────────
+
+// makeSpan is a helper that builds a TextSpan at a given position.
+func makeSpan(text string, x, y, fs float64) TextSpan {
+	return TextSpan{Text: text, X: x, Y: y, EndX: x + float64(len(text))*fs*0.6, FontSize: fs}
+}
+
+// TestSpansToStringVisualOrder verifies that preserveOrder=false sorts spans
+// by Y descending then X ascending, regardless of the order they were appended.
+func TestSpansToStringVisualOrder(t *testing.T) {
+	// Two "lines": y=700 has "Hello World", y=680 has "Second line".
+	// We supply them in the wrong spatial order to confirm the sort fixes it.
+	spans := []TextSpan{
+		makeSpan("Second", 72, 680, 12),
+		makeSpan("Hello", 72, 700, 12),
+		makeSpan("line", 115, 680, 12),
+		makeSpan("World", 120, 700, 12),
+	}
+	got := spansToString(spans, false)
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected 2 lines, got %d: %q", len(lines), got)
+	}
+	if !strings.Contains(lines[0], "Hello") || !strings.Contains(lines[0], "World") {
+		t.Errorf("first line should contain 'Hello World', got %q", lines[0])
+	}
+	if !strings.Contains(lines[1], "Second") || !strings.Contains(lines[1], "line") {
+		t.Errorf("second line should contain 'Second line', got %q", lines[1])
+	}
+}
+
+// TestSpansToStringPreserveOrder verifies that preserveOrder=true keeps spans
+// in exactly the order they were supplied, even when that order is not
+// Y-descending. This mirrors how a marked-content PDF's BDC/EMC sequence
+// encodes logical order that may differ from visual position.
+func TestSpansToStringPreserveOrder(t *testing.T) {
+	// Simulate a two-column layout where the content stream emits all of
+	// column 2 before column 1 (legal, common in some generators): the
+	// content-stream order here is [col2-line1, col2-line2, col1-line1, col1-line2].
+	// With preserveOrder=false we'd get col1 first (higher X); with
+	// preserveOrder=true we preserve the generator's intended sequence.
+	spans := []TextSpan{
+		makeSpan("RightA", 300, 700, 12), // column 2, line 1
+		makeSpan("RightB", 300, 688, 12), // column 2, line 2
+		makeSpan("LeftA", 72, 700, 12),   // column 1, line 1
+		makeSpan("LeftB", 72, 688, 12),   // column 1, line 2
+	}
+	got := spansToString(spans, true)
+	idxRight := strings.Index(got, "Right")
+	idxLeft := strings.Index(got, "Left")
+	if idxLeft < 0 || idxRight < 0 {
+		t.Fatalf("spans missing from output: %q", got)
+	}
+	if idxLeft < idxRight {
+		t.Errorf("preserveOrder=true should keep RightA before LeftA, got: %q", got)
+	}
+}
+
+// TestSpansToStringWordGapBothModes confirms that word-gap insertion (space
+// between runs whose X gap exceeds 15% of font size) works in both modes.
+func TestSpansToStringWordGapBothModes(t *testing.T) {
+	// Two adjacent runs on the same Y line with a realistic gap.
+	// EndX of first span = 72 + 5*12*0.6 = 108; gap to 115 is 7 > 12*0.15=1.8
+	spans := []TextSpan{
+		{Text: "Hello", X: 72, Y: 700, EndX: 108, FontSize: 12},
+		{Text: "World", X: 115, Y: 700, EndX: 155, FontSize: 12},
+	}
+	for _, po := range []bool{false, true} {
+		got := spansToString(spans, po)
+		if !strings.Contains(got, "Hello World") {
+			t.Errorf("preserveOrder=%v: expected space between runs, got %q", po, got)
+		}
+	}
+}
+
+// TestSpansToStringNoGapNoSpace confirms that tightly adjacent runs (kerning)
+// do NOT get a spurious space inserted between them.
+func TestSpansToStringNoGapNoSpace(t *testing.T) {
+	// EndX of first run = 72 + gap of only 1 point (< 12*0.15=1.8).
+	spans := []TextSpan{
+		{Text: "Hel", X: 72, Y: 700, EndX: 90, FontSize: 12},
+		{Text: "lo", X: 91, Y: 700, EndX: 103, FontSize: 12},
+	}
+	got := spansToString(spans, false)
+	if strings.Contains(got, " ") {
+		t.Errorf("expected no space for tight kerning gap, got %q", got)
+	}
+}
+
+// ─── Extractor: sawMarkedContent flag ────────────────────────────────────────
+
+// TestExtractorSawMarkedContentBMC verifies the flag is set by BMC.
+func TestExtractorSawMarkedContentBMC(t *testing.T) {
+	pg := buildMinimalPage()
+	cs := buildCS(
+		Name("Span"), "BMC",
+		"BT", Name("F1"), Integer(12), "Tf",
+		Integer(72), Integer(700), "Td",
+		String("Hi"), "Tj",
+		"ET",
+		"EMC",
+	)
+	ex := newExtractor(pg, nil, ExtractionOptions{})
+	_ = ex.process(cs)
+	if !ex.sawMarkedContent {
+		t.Error("sawMarkedContent should be true after BMC")
+	}
+}
+
+// TestExtractorSawMarkedContentBDC verifies the flag is set by BDC.
+func TestExtractorSawMarkedContentBDC(t *testing.T) {
+	pg := buildMinimalPage()
+	cs := buildCS(
+		Name("P"), Dict{Name("MCID"): Integer(0)}, "BDC",
+		"BT", Name("F1"), Integer(12), "Tf",
+		Integer(72), Integer(700), "Td",
+		String("Hi"), "Tj",
+		"ET",
+		"EMC",
+	)
+	ex := newExtractor(pg, nil, ExtractionOptions{})
+	_ = ex.process(cs)
+	if !ex.sawMarkedContent {
+		t.Error("sawMarkedContent should be true after BDC")
+	}
+}
+
+// TestExtractorNoMarkedContent verifies the flag stays false for plain content.
+func TestExtractorNoMarkedContent(t *testing.T) {
+	pg := buildMinimalPage()
+	cs := buildCS(
+		"BT", Name("F1"), Integer(12), "Tf",
+		Integer(72), Integer(700), "Td",
+		String("Hi"), "Tj",
+		"ET",
+	)
+	ex := newExtractor(pg, nil, ExtractionOptions{})
+	_ = ex.process(cs)
+	if ex.sawMarkedContent {
+		t.Error("sawMarkedContent should be false when no BMC/BDC present")
+	}
+}
+
+// ─── preserveContentOrder decision ───────────────────────────────────────────
+
+// TestPreserveContentOrderNoMarkedContent: no marked content → visual sort.
+func TestPreserveContentOrderNoMarkedContent(t *testing.T) {
+	pg := buildMinimalPage()
+	// Page has no struct tree (buildMinimalPage creates a bare Document).
+	ex := newExtractor(pg, nil, ExtractionOptions{})
+	ex.sawMarkedContent = false
+	if pg.preserveContentOrder(ex) {
+		t.Error("no marked content → should use visual sort (preserveOrder=false)")
+	}
+}
+
+// TestPreserveContentOrderMarkedNoStructTree: marked content, no struct tree → content-stream order.
+func TestPreserveContentOrderMarkedNoStructTree(t *testing.T) {
+	pg := buildMinimalPage()
+	// buildMinimalPage uses a bare &Document{} with no catalog, so
+	// HasStructTree() returns false.
+	ex := newExtractor(pg, nil, ExtractionOptions{})
+	ex.sawMarkedContent = true
+	if !pg.preserveContentOrder(ex) {
+		t.Error("marked content + no struct tree → should preserve content-stream order")
+	}
+}
+
+// TestPreserveContentOrderMarkedWithStructTree: marked content + struct tree → visual sort.
+// TestPreserveContentOrderMarkedWithStructTreeCoveringPage: marked content +
+// a struct tree that genuinely references this page (a real MCR pointing at
+// pageRef) → visual sort, since the struct tree provides an actual,
+// page-specific signal that content-stream order might not be reading order.
+func TestPreserveContentOrderMarkedWithStructTreeCoveringPage(t *testing.T) {
+	pageRef := Ref{Num: 3, Gen: 0}
+	doc := &Document{
+		pools:    newPools(),
+		objCache: make(map[int]Object),
+		stmCache: make(map[int]*objStream),
+		xref:     xrefTable{entries: make(map[int]*xrefEntry)},
+		trailer:  Dict{Name("Root"): Ref{Num: 1, Gen: 0}},
+	}
+	doc.objCache[1] = Dict{
+		Name("Type"): Name("Catalog"),
+		Name("StructTreeRoot"): Dict{
+			Name("Type"): Name("StructTreeRoot"),
+			Name("K"): Dict{
+				Name("Type"): Name("StructElem"),
+				Name("S"):    Name("P"),
+				Name("K"): Dict{
+					Name("Type"): Name("MCR"),
+					Name("Pg"):   pageRef,
+					Name("MCID"): Integer(0),
+				},
+			},
+		},
+		Name("Pages"): Ref{Num: 2, Gen: 0},
+	}
+
+	pg := &Page{
+		doc:       doc,
+		ref:       pageRef,
+		fonts:     map[Name]*Font{Name("F1"): fallbackFont()},
+		Resources: Dict{},
+	}
+
+	ex := newExtractor(pg, nil, ExtractionOptions{})
+	ex.sawMarkedContent = true
+
+	if !pg.preserveContentOrder(ex) {
+		t.Error("marked content + struct tree covering this page → should preserve the struct-tree order (preserveOrder=true)")
+	}
+}
+
+// TestPreserveContentOrderMarkedWithUnrelatedStructTree reproduces the actual
+// reported bug: a document has a structure tree (covering some OTHER page),
+// but this specific page's own marked content isn't referenced by it at all.
+// Content-stream order must still be used for this page — the mere existence
+// of a structure tree elsewhere in the document must not silently override a
+// perfectly reliable page-local ordering signal.
+func TestPreserveContentOrderMarkedWithUnrelatedStructTree(t *testing.T) {
+	otherPageRef := Ref{Num: 5, Gen: 0} // the page the struct tree actually covers
+	thisPageRef := Ref{Num: 8, Gen: 0}  // the page we're actually extracting
+
+	doc := &Document{
+		pools:    newPools(),
+		objCache: make(map[int]Object),
+		stmCache: make(map[int]*objStream),
+		xref:     xrefTable{entries: make(map[int]*xrefEntry)},
+		trailer:  Dict{Name("Root"): Ref{Num: 1, Gen: 0}},
+	}
+	doc.objCache[1] = Dict{
+		Name("Type"): Name("Catalog"),
+		Name("StructTreeRoot"): Dict{
+			Name("Type"): Name("StructTreeRoot"),
+			Name("K"): Dict{
+				Name("Type"): Name("StructElem"),
+				Name("S"):    Name("H1"),
+				Name("K"): Dict{
+					Name("Type"): Name("MCR"),
+					Name("Pg"):   otherPageRef, // NOT thisPageRef
+					Name("MCID"): Integer(0),
+				},
+			},
+		},
+		Name("Pages"): Ref{Num: 2, Gen: 0},
+	}
+
+	pg := &Page{
+		doc:       doc,
+		ref:       thisPageRef,
+		fonts:     map[Name]*Font{Name("F1"): fallbackFont()},
+		Resources: Dict{},
+	}
+
+	ex := newExtractor(pg, nil, ExtractionOptions{})
+	ex.sawMarkedContent = true
+
+	if !pg.preserveContentOrder(ex) {
+		t.Error("marked content on a page NOT covered by the document's struct tree → " +
+			"should still use content-stream order (preserveOrder=true), " +
+			"regardless of the struct tree covering other pages")
+	}
+}
+
+// TestStructTreeCoversPage directly exercises the new page-scoped coverage
+// check in isolation from preserveContentOrder's other logic.
+func TestStructTreeCoversPage(t *testing.T) {
+	coveredRef := Ref{Num: 4, Gen: 0}
+	uncoveredRef := Ref{Num: 9, Gen: 0}
+
+	doc := &Document{
+		pools:    newPools(),
+		objCache: make(map[int]Object),
+		stmCache: make(map[int]*objStream),
+		xref:     xrefTable{entries: make(map[int]*xrefEntry)},
+		trailer:  Dict{Name("Root"): Ref{Num: 1, Gen: 0}},
+	}
+	doc.objCache[1] = Dict{
+		Name("Type"): Name("Catalog"),
+		Name("StructTreeRoot"): Dict{
+			Name("Type"): Name("StructTreeRoot"),
+			Name("K"): Dict{
+				Name("Type"): Name("StructElem"),
+				Name("K"): Dict{
+					Name("Type"): Name("MCR"),
+					Name("Pg"):   coveredRef,
+					Name("MCID"): Integer(0),
+				},
+			},
+		},
+	}
+
+	if !StructTreeCoversPage(doc, coveredRef) {
+		t.Error("expected StructTreeCoversPage=true for the page an MCR actually references")
+	}
+	if StructTreeCoversPage(doc, uncoveredRef) {
+		t.Error("expected StructTreeCoversPage=false for a page no MCR references")
+	}
+}
+
+// TestStructTreeCoversPageNoStructTree confirms the check degrades cleanly
+// (returns false, not an error/panic) when there's no struct tree at all.
+func TestStructTreeCoversPageNoStructTree(t *testing.T) {
+	doc := &Document{
+		pools:    newPools(),
+		objCache: make(map[int]Object),
+		stmCache: make(map[int]*objStream),
+		xref:     xrefTable{entries: make(map[int]*xrefEntry)},
+		trailer:  Dict{Name("Root"): Ref{Num: 1, Gen: 0}},
+	}
+	doc.objCache[1] = Dict{
+		Name("Type"):  Name("Catalog"),
+		Name("Pages"): Ref{Num: 2, Gen: 0},
+	}
+	if StructTreeCoversPage(doc, Ref{Num: 3, Gen: 0}) {
+		t.Error("expected false when the document has no /StructTreeRoot at all")
+	}
+}
+
+// ─── End-to-end ordering via ExtractString ───────────────────────────────────
+
+// TestExtractStringContentStreamOrder verifies that a page with BDC but no
+// struct tree returns text in content-stream sequence, not sorted visually.
+//
+// The content stream emits "Second" (Y=680) before "First" (Y=700). Without
+// preserveOrder, visual sort would put "First" first. With preserveOrder
+// (triggered because BDC is present and there's no struct tree), "Second"
+// must appear first.
+func TestExtractStringContentStreamOrder(t *testing.T) {
+	pg := buildMinimalPage()
+	cs := buildCS(
+		// First BDC block: emits "Second" at the lower Y position
+		Name("P"), Dict{Name("MCID"): Integer(0)}, "BDC",
+		"BT", Name("F1"), Integer(12), "Tf",
+		Integer(72), Integer(680), "Td",
+		String("Second"), "Tj",
+		"ET",
+		"EMC",
+		// Second BDC block: emits "First" at the higher Y position
+		Name("P"), Dict{Name("MCID"): Integer(1)}, "BDC",
+		"BT", Name("F1"), Integer(12), "Tf",
+		Integer(72), Integer(700), "Td",
+		String("First"), "Tj",
+		"ET",
+		"EMC",
+	)
+	pg.content = cs
+	pg.loaded = true
+
+	// No struct tree → preserveContentOrder=true → content-stream order.
+	got, err := pg.ExtractString()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxSecond := strings.Index(got, "Second")
+	idxFirst := strings.Index(got, "First")
+	if idxSecond < 0 || idxFirst < 0 {
+		t.Fatalf("missing expected text in %q", got)
+	}
+	if idxFirst < idxSecond {
+		t.Errorf("content-stream order: 'Second' (emitted first) should precede 'First', got: %q", got)
+	}
+}
+
+// TestExtractStringVisualOrderNoMarkedContent verifies that without BDC/BMC,
+// the same stream is re-sorted into visual order (First at Y=700 before
+// Second at Y=680), regardless of emission order.
+func TestExtractStringVisualOrderNoMarkedContent(t *testing.T) {
+	pg := buildMinimalPage()
+	cs := buildCS(
+		// Same content, but plain Tj with no BDC wrappers.
+		"BT", Name("F1"), Integer(12), "Tf",
+		Integer(72), Integer(680), "Td",
+		String("Second"), "Tj",
+		"ET",
+		"BT", Name("F1"), Integer(12), "Tf",
+		Integer(72), Integer(700), "Td",
+		String("First"), "Tj",
+		"ET",
+	)
+	pg.content = cs
+	pg.loaded = true
+
+	// No marked content → preserveContentOrder=false → visual sort.
+	got, err := pg.ExtractString()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxSecond := strings.Index(got, "Second")
+	idxFirst := strings.Index(got, "First")
+	if idxSecond < 0 || idxFirst < 0 {
+		t.Fatalf("missing expected text in %q", got)
+	}
+	if idxSecond < idxFirst {
+		t.Errorf("visual sort: 'First' (Y=700, higher) should precede 'Second' (Y=680), got: %q", got)
+	}
+}

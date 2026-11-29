@@ -18,6 +18,9 @@ func TestWriteTextOrRunOcr(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !tesswrap.Initialized {
+		t.Skip("tesseract is not available")
+	}
 	tesswrap.Languages = "eng"
 	df := docfactory.New(conf, nil)
 	extract := New(conf, df, &cache.NopCache{}, nil, nil)
