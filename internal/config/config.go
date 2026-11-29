@@ -23,8 +23,8 @@ type TesConfig struct {
 	// If true the service will exit with an error if NATS or JetStream can't be connected
 	FailWithoutJetstream bool `env:"TES_FAIL_WITHOUT_JS" default:"true"`
 	// Maximum content length (size in bytes) of a file that is being converted in-process
-	// rather by a subprocess in fork-exec style. Default: 2 MiB
-	ForkThreshold int64 `env:"TES_FORK_THRESHOLD" default:"2097152"`
+	// rather by a subprocess in fork-exec style. Default: 6 MiB
+	ForkThreshold int64 `env:"TES_FORK_THRESHOLD" default:"6291456"`
 	// Disable Accept-Encoding=gzip header in outgoing HTTP Requests
 	HttpClientDisableCompression bool `env:"TES_HTTP_CLIENT_DISABLE_COMPRESSION" default:"false"`
 	// Log level (DEBUG, INFO, WARN, ERROR)
