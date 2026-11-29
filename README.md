@@ -20,8 +20,8 @@ Apache [Tika](https://tika.apache.org/) and [Kreuzberg](https://kreuzberg.dev/) 
   - DOCX and PPTX
   - legacy MS Word (.doc) and PowerPoint (.ppt) files
   - RTF
-- Two Pure Go PDF Engine
-- Additional Support for three mature runtime-pluggable C/C++ PDF engines
+- Two pure-Go PDF backends
+- Additional support for three mature runtime-pluggable C/C++ PDF engines
     - Google Chromium's [PDFium](https://pdfium.googlesource.com/pdfium/)
     - Free Desktops [Poppler](https://poppler.freedesktop.org/)
     - Artifex' [MuPDF](https://mupdf.com/)
