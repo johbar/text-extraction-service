@@ -45,7 +45,7 @@ jobs:
           done
           ls -lah ./dist/
       - name: Save GNU Linux and Windows Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: "tes-linux-window-pdfium-embedded"
           path: ./dist/*
