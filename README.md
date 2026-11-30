@@ -41,11 +41,12 @@ Apache [Tika](https://tika.apache.org/) and [Kreuzberg](https://kreuzberg.dev/) 
 
 ## License
 
-This service inherits the Open Source license of the PDF lib used at runtime:
+This service inherits the Open Source license of the PDF backend lib used at runtime:
 
 - PDFium: [Apache-2](https://pdfium.googlesource.com/pdfium/+/master/LICENSE)
 - Poppler: GPL-2.0
 - MuPDF: AGPL-3.0 (commercial license available)
+- No external lib (pure Go): Apache-2
 
 This approach is unusual and probably problematic.
 There is an unresolved debate about the consequences of linking against GPL libraries concerning the licensing obligations of a software.
@@ -88,19 +89,23 @@ Additional design considerations and assumptions:
 
 ## Quick start
 
-On the [releases page](https://github.com/johbar/text-extraction-service/releases/) you find binaries that have `libpdfium.so`/`libpdfium.dylib`/`pdfium.dll` embedded.
+On the [releases page](https://github.com/johbar/text-extraction-service/releases/) you find binaries with and without an embedded `libpdfium.so`/`libpdfium.dylib`/`pdfium.dll`, plus fully static Linux binaries.
 See latest releases below.
 
-| OS      | Variant | Architecture | PDFium embedded                                                                                                            | Solo                                                                                                                                     |
+| OS      | Variant | Architecture | Solo                                                                                                                       | PDFium embedded                                                                                                                          |
 |---------|---------|--------------|----------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
-| Linux   | glibc   | amd64        | [tes-linux-amd64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-linux-amd64.gz)           | [tes-linux-amd64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-pdfium-linux-amd64.gz)                  |
+| Linux   | glibc   | amd64        | [tes-linux-amd64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-linux-amd64.gz)           | [tes-pdfium-linux-amd64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-pdfium-linux-amd64.gz)           |
 | Linux   | glibc   | arm64        | [tes-linux-arm64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-linux-arm64.gz)           | [tes-pdfium-linux-arm64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-pdfium-linux-arm64.gz)           |
 | Linux   | musl    | amd64        | [tes-musl-linux-amd64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-musl-linux-amd64.gz) | [tes-pdfium-musl-linux-amd64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-pdfium-musl-linux-amd64.gz) |
-| Linux   | musl    | arm64        | [tes-musl-linux-amd64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-musl-linux-arm64.gz) | [tes-pdfium-musl-linux-arm64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-pdfium-musl-linux-arm64.gz) |
-| MacOs   |         | arm64        | [tes-mac-amd64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-mac-amd64.gz)               | [tes-pdfium-mac-amd64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-pdfium-mac-amd64.gz)               |
-| MacOs   |         | amd64        | [tes-mac-arm64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-mac-arm64.gz)               | [tes-pdfium-mac-arm64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-pdfium-mac-arm64.gz)               |
+| Linux   | musl    | arm64        | [tes-musl-linux-arm64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-musl-linux-arm64.gz) | [tes-pdfium-musl-linux-arm64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-pdfium-musl-linux-arm64.gz) |
+| Linux   | static  | amd64        | [tes-static-linux-amd64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-static-linux-amd64.gz) | —                                                                                                                                        |
+| Linux   | static  | arm64        | [tes-static-linux-arm64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-static-linux-arm64.gz) | —                                                                                                                                        |
+| MacOS   |         | amd64        | [tes-mac-amd64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-mac-amd64.gz)               | [tes-pdfium-mac-amd64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-pdfium-mac-amd64.gz)               |
+| MacOS   |         | arm64        | [tes-mac-arm64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-mac-arm64.gz)               | [tes-pdfium-mac-arm64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-pdfium-mac-arm64.gz)               |
 | Windows |         | amd64        | [tes-windows-amd64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-windows-amd64.gz)       | [tes-pdfium-windows-amd64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-pdfium-windows-amd64.exe.gz)   |
 | Windows |         | arm64        | [tes-windows-arm64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-windows-arm64.exe.gz)   | [tes-pdfium-windows-arm64](https://github.com/johbar/text-extraction-service/releases/latest/download/tes-pdfium-windows-arm64.exe.gz)   |
+
+The static Linux binaries are built with `CGO_ENABLED=0` and `-tags static,netgo`; they require no libc or shared PDF library.
 
 On *nix systems you need to `chmod +x` the binary after `gunzip`ing it.
 
