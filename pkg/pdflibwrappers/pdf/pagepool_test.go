@@ -23,8 +23,18 @@ func pooledContentPage(doc *Document, text string) *Page {
 }
 
 func newPoolTestDoc() *Document {
+	return newPoolTestDocWithContentPool(newPools().contentBuf)
+}
+
+// newPoolTestDocWithContentPool builds a Document whose pools otherwise use
+// the shared set but whose contentBuf is p. Tests that need to observe what
+// Page.Close pooled use this with a recordingPool, since sync.Pool may drop
+// or steal entries.
+func newPoolTestDocWithContentPool(p pool) *Document {
+	ps := *newPools() // safe to copy: fields are interface values, not locks
+	ps.contentBuf = p
 	return &Document{
-		pools:    newPools(),
+		pools:    &ps,
 		objCache: make(map[int]Object),
 		stmCache: make(map[int]*objStream),
 		xref:     xrefTable{entries: make(map[int]*xrefEntry)},
@@ -103,12 +113,14 @@ func TestPageContentPoolingManyGenerations(t *testing.T) {
 // original, now-orphaned one — so the next page actually benefits from the
 // larger capacity instead of silently pooling a stale, undersized buffer.
 func TestPageClosePooledBufferReflectsGrowth(t *testing.T) {
-	doc := newPoolTestDoc()
-
 	// Prime the pool with a deliberately tiny buffer so the first real
-	// page's content is guaranteed to outgrow it.
-	tiny := make([]byte, 0, 4)
-	doc.pools.contentBuf.Put(&tiny)
+	// page's content is guaranteed to outgrow it. A recordingPool is used
+	// instead of sync.Pool so the Put below cannot be silently dropped.
+	contentPool := &recordingPool{newFn: func() any {
+		b := make([]byte, 0, 4)
+		return &b
+	}}
+	doc := newPoolTestDocWithContentPool(contentPool)
 
 	long := pooledContentPage(doc, "content long enough to force at least one regrowth of a 4-byte buffer")
 	got, err := long.ExtractString()
@@ -123,17 +135,15 @@ func TestPageClosePooledBufferReflectsGrowth(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The pool should now hold a buffer with capacity >= len(want), not the
-	// original 4-byte one — verified indirectly: extracting a page with
-	// content just as long must still work correctly (would still pass even
-	// without this fix, but combined with the direct capacity check below,
-	// this confirms Close() propagated the grown buffer back to the pool).
-	bufPtr := doc.pools.contentBuf.Get().(*[]byte)
+	// Close must pool the grown buffer, not the original 4-byte one.
+	if len(contentPool.items) != 1 {
+		t.Fatalf("Close pooled %d buffers, want 1", len(contentPool.items))
+	}
+	bufPtr := contentPool.items[0].(*[]byte)
 	if cap(*bufPtr) < len(want) {
 		t.Errorf("pooled buffer capacity = %d, want >= %d (Close should pool the grown buffer, not the original tiny one)",
 			cap(*bufPtr), len(want))
 	}
-	doc.pools.contentBuf.Put(bufPtr)
 }
 
 // TestPageCloseWithoutEnsureContentIsSafe confirms Close() doesn't panic or

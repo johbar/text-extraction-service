@@ -167,15 +167,15 @@ func (d *Document) close() error {
 	}
 
 	if d.objCache != nil {
-		putMapCapped(&d.pools.objCacheBuf, d.objCache)
+		putMapCapped(d.pools.objCacheBuf, d.objCache)
 		d.objCache = nil
 	}
 	if d.stmCache != nil {
-		putMapCapped(&d.pools.stmCacheBuf, d.stmCache)
+		putMapCapped(d.pools.stmCacheBuf, d.stmCache)
 		d.stmCache = nil
 	}
 	if d.xref.entries != nil {
-		putMapCapped(&d.pools.xrefEntriesBuf, d.xref.entries)
+		putMapCapped(d.pools.xrefEntriesBuf, d.xref.entries)
 		d.xref.entries = nil
 	}
 

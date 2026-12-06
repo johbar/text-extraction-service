@@ -619,7 +619,7 @@ func (e *extractor) showString(data []byte) {
 
 	if suppressed || len(buf) == 0 {
 		*bufPtr = buf[:0]
-		putBytesCapped(&e.page.doc.pools.textBuf, bufPtr)
+		putBytesCapped(e.page.doc.pools.textBuf, bufPtr)
 		return
 	}
 
@@ -630,7 +630,7 @@ func (e *extractor) showString(data []byte) {
 	// ExtractString/WriteText (streaming mode) instead of ExtractText.
 	text := string(buf)
 	*bufPtr = buf[:0]
-	putBytesCapped(&e.page.doc.pools.textBuf, bufPtr)
+	putBytesCapped(e.page.doc.pools.textBuf, bufPtr)
 
 	// Tag the span if it came from an allowed artifact sequence.
 	var artifactType Name
@@ -829,7 +829,7 @@ func (e *extractor) doXObject(name Name) {
 		// discarding it via reassignment below — otherwise every Form
 		// XObject with its own /Font resources leaks one map's worth of
 		// capacity to the GC instead of feeding it back for reuse.
-		putMapCapped(&e.page.doc.pools.fontMapBuf, e.page.fonts)
+		putMapCapped(e.page.doc.pools.fontMapBuf, e.page.fonts)
 	}
 	e.page.Resources = savedRes
 	e.page.fonts = savedFonts
@@ -1016,7 +1016,8 @@ func (e *extractor) finishTextBlock() {
 	for _, sp := range newSpans {
 		b.WriteString(sp.Text)
 	}
-	if isDuplicateBlock(&e.keptBlocks, b.String(), first.X, first.Y, first.FontSize) {
+	blockText := b.String()
+	if isDuplicateBlock(&e.keptBlocks, blockText, first.X, first.Y, first.FontSize) {
 		e.spans = e.spans[:e.blockStartSpan]
 	}
 }
@@ -1661,7 +1662,10 @@ func visualOrder(n int, yAt, xAt func(int) float64, lineThresh float64) []int {
 // by more than half the average font size, and word spaces are inserted
 // wherever the gap between EndX of one span and X of the next exceeds ~15%
 // of the font size (i.e. the runs are genuinely separated in the source,
-// not just consecutive Tj calls from the same word).
+// not just consecutive Tj calls from the same word). Runs of ASCII spaces in
+// the source are collapsed to a single space, and whitespace-only spans that
+// merely overprint an adjacent run are dropped — see writeSpanText and
+// coveredByPreviousSpan.
 func spansToString(spans []TextSpan, preserveOrder bool) string {
 	if len(spans) == 0 {
 		return ""
@@ -1703,27 +1707,150 @@ func writeAssembledSpans(buf *bytes.Buffer, spans []TextSpan, preserveOrder bool
 
 // assembleSpansTo writes an already-ordered slice of spans into buf,
 // inserting '\n' on significant Y changes and ' ' on genuine inter-word gaps.
+// Runs of ASCII spaces in the source text are collapsed to a single space; see
+// writeSpanText for why that is necessary.
 func assembleSpansTo(buf *bytes.Buffer, spans []TextSpan, lineThresh float64) {
 	prevY := spans[0].Y
 	prevEndX := math.Inf(-1)
+	prevStartX := math.Inf(1)
+	prevNonSpace := false
+	lastSpace := false
 
 	for _, sp := range spans {
 		newLine := math.Abs(sp.Y-prevY) > lineThresh
+		if coveredByPreviousSpan(sp.X, sp.EndX, sp.FontSize, sp.Text, newLine, prevNonSpace, prevStartX, prevEndX) {
+			continue
+		}
 		if newLine {
 			buf.WriteByte('\n')
+			lastSpace = false
 			prevY = sp.Y
 		} else if prevEndX != math.Inf(-1) {
 			gap := sp.X - prevEndX
-			if gap > sp.FontSize*0.15 {
+			if gap > sp.FontSize*0.15 && !lastSpace {
 				buf.WriteByte(' ')
+				lastSpace = true
 			}
 		}
-		buf.WriteString(sp.Text)
+		writeSpanText(buf, sp.Text, &lastSpace)
+		prevStartX = sp.X
+		prevNonSpace = !isASCIIWhitespaceOnly(sp.Text)
 		if sp.EndX != 0 || sp.EndY != 0 {
 			prevEndX = sp.EndX
 		} else {
 			prevEndX = sp.X + estimateWidth(sp)
 		}
+	}
+}
+
+// coveredByPreviousSpan reports whether sp is a whitespace-only span lying
+// entirely inside the previous span's advance box on the same line. Such
+// spans are overprinted duplicates: PDF producers frequently draw a word
+// space twice, once inside a text run and again as a separate (often
+// invisible) space glyph at exactly the same position. Because structure-tree
+// ordering can place that standalone space after the whole visible run — even
+// when the whitespace it duplicates is in the middle of the run — writing it
+// would split a word (e.g. "kön" + duplicate space + "nen"). The visible run
+// already carries the whitespace, so the duplicate contributes nothing.
+//
+// Containment is deliberately strict: a genuine standalone word space starts
+// at the previous run's EndX and extends past it, so it is not covered. Only
+// the small tolerance below allows for font-metric rounding.
+func coveredByPreviousSpan(x, endX, fontSize float64, text string, newLine, prevNonSpace bool, prevStartX, prevEndX float64) bool {
+	if newLine || !prevNonSpace || endX <= 0 || prevEndX == math.Inf(-1) {
+		return false
+	}
+	if !isASCIIWhitespaceOnly(text) {
+		return false
+	}
+	tol := fontSize * 0.05
+	if tol < 0.1 {
+		tol = 0.1
+	}
+	return x >= prevStartX-tol && endX <= prevEndX+tol
+}
+
+// coveredByPreviousSpanBytes is coveredByPreviousSpan's arena-slice
+// counterpart, used by writeArenaSpans.
+func coveredByPreviousSpanBytes(x, endX, fontSize float64, text []byte, newLine, prevNonSpace bool, prevStartX, prevEndX float64) bool {
+	if newLine || !prevNonSpace || endX <= 0 || prevEndX == math.Inf(-1) {
+		return false
+	}
+	if !isASCIIWhitespaceOnlyBytes(text) {
+		return false
+	}
+	tol := fontSize * 0.05
+	if tol < 0.1 {
+		tol = 0.1
+	}
+	return x >= prevStartX-tol && endX <= prevEndX+tol
+}
+
+// isASCIIWhitespaceOnly reports whether s consists solely of ASCII whitespace
+// (possibly empty). Non-breaking and other Unicode spaces are treated as
+// content, not as collapsible layout whitespace.
+func isASCIIWhitespaceOnly(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\n', '\v', '\f', '\r':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isASCIIWhitespaceOnlyBytes is isASCIIWhitespaceOnly's []byte counterpart for
+// the arena/meta streaming path.
+func isASCIIWhitespaceOnlyBytes(s []byte) bool {
+	for _, c := range s {
+		switch c {
+		case ' ', '\t', '\n', '\v', '\f', '\r':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// writeSpanText writes s to buf, collapsing each run of ASCII spaces to a
+// single space. lastSpace tracks whether the last byte written (by this
+// helper or by the caller's gap/newline logic) was a space.
+//
+// PDF producers routinely draw the same word space more than once — often
+// once as part of a text run and again as a separate, sometimes invisible,
+// space glyph at the same position, or as separate MCID-tagged chunks. Visual
+// renderers show only one space, and PDFium's text extraction normalizes such
+// runs as well (verified against a minimal PDF: "a  b" extracts as "a b").
+// Without this, duplicated spaces surface as visible "  " in extracted text.
+func writeSpanText(buf *bytes.Buffer, s string, lastSpace *bool) {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' {
+			if *lastSpace {
+				continue
+			}
+			*lastSpace = true
+		} else {
+			*lastSpace = false
+		}
+		buf.WriteByte(c)
+	}
+}
+
+// writeSpanTextBytes is writeSpanText's arena-slice counterpart, used by
+// writeArenaSpans to avoid materializing a string per span.
+func writeSpanTextBytes(buf *bytes.Buffer, s []byte, lastSpace *bool) {
+	for _, c := range s {
+		if c == ' ' {
+			if *lastSpace {
+				continue
+			}
+			*lastSpace = true
+		} else {
+			*lastSpace = false
+		}
+		buf.WriteByte(c)
 	}
 }
 
@@ -1765,19 +1892,30 @@ func writeAssembledArena(buf *bytes.Buffer, arena []byte, meta []spanMeta, prese
 func writeArenaSpans(buf *bytes.Buffer, arena []byte, meta []spanMeta, lineThresh float64) {
 	prevY := meta[0].y
 	prevEndX := math.Inf(-1)
+	prevStartX := math.Inf(1)
+	prevNonSpace := false
+	lastSpace := false
 
 	for _, m := range meta {
 		newLine := math.Abs(m.y-prevY) > lineThresh
+		text := arena[m.start : m.start+m.length]
+		if coveredByPreviousSpanBytes(m.x, m.endX, m.fontSize, text, newLine, prevNonSpace, prevStartX, prevEndX) {
+			continue
+		}
 		if newLine {
 			buf.WriteByte('\n')
+			lastSpace = false
 			prevY = m.y
 		} else if prevEndX != math.Inf(-1) {
 			gap := m.x - prevEndX
-			if gap > m.fontSize*0.15 {
+			if gap > m.fontSize*0.15 && !lastSpace {
 				buf.WriteByte(' ')
+				lastSpace = true
 			}
 		}
-		buf.Write(arena[m.start : m.start+m.length])
+		writeSpanTextBytes(buf, text, &lastSpace)
+		prevStartX = m.x
+		prevNonSpace = !isASCIIWhitespaceOnlyBytes(text)
 		if m.endX != 0 || m.endY != 0 {
 			prevEndX = m.endX
 		} else {

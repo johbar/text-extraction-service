@@ -2,7 +2,6 @@ package pdf
 
 import (
 	"bytes"
-	"sync"
 	"testing"
 )
 
@@ -129,79 +128,101 @@ func TestDocumentCloseWithNilMapsIsSafe(t *testing.T) {
 
 // ─── putMapCapped ─────────────────────────────────────────────────────────────
 
-func TestPutMapCappedClearsBeforePooling(t *testing.T) {
-	var pool sync.Pool
-	m := map[int]string{1: "a", 2: "b"}
-	putMapCapped(&pool, m)
+// recordingPool is a deterministic pool: unlike sync.Pool it never discards
+// or steals entries, so "was this value pooled?" assertions are reliable even
+// under -race. newFn, if set, supplies values on a Get miss like sync.Pool.New.
+type recordingPool struct {
+	items []any
+	newFn func() any
+}
 
-	got := pool.Get().(map[int]string)
+func (p *recordingPool) Put(x any) { p.items = append(p.items, x) }
+
+func (p *recordingPool) Get() any {
+	if n := len(p.items); n > 0 {
+		x := p.items[n-1]
+		p.items[n-1] = nil
+		p.items = p.items[:n-1]
+		return x
+	}
+	if p.newFn != nil {
+		return p.newFn()
+	}
+	return nil
+}
+
+func TestPutMapCappedClearsBeforePooling(t *testing.T) {
+	pool := &recordingPool{}
+	m := map[int]string{1: "a", 2: "b"}
+	putMapCapped(pool, m)
+
+	if len(pool.items) != 1 {
+		t.Fatalf("expected map to be pooled, got %d puts", len(pool.items))
+	}
+	got := pool.items[0].(map[int]string)
 	if len(got) != 0 {
 		t.Errorf("expected cleared map, got %d entries", len(got))
 	}
 }
 
 func TestPutMapCappedRespectsThreshold(t *testing.T) {
-	var pool sync.Pool
+	pool := &recordingPool{}
 	big := make(map[int]int, maxPooledMapEntries+1)
 	for i := 0; i < maxPooledMapEntries+1; i++ {
 		big[i] = i
 	}
-	putMapCapped(&pool, big)
+	putMapCapped(pool, big)
 
-	// Nothing should have been pooled — Get() must fall through to
-	// returning nil (no New func set on this local test pool).
-	got := pool.Get()
-	if got != nil {
+	if len(pool.items) != 0 {
 		t.Error("expected an oversized map to be excluded from pooling")
 	}
 }
 
 func TestPutMapCappedUnderThresholdIsPooled(t *testing.T) {
-	var pool sync.Pool
+	pool := &recordingPool{}
 	small := map[int]int{1: 1}
-	putMapCapped(&pool, small)
+	putMapCapped(pool, small)
 
-	got := pool.Get()
-	if got == nil {
-		t.Error("expected a normally-sized map to be pooled")
+	if len(pool.items) != 1 {
+		t.Errorf("expected a normally-sized map to be pooled, got %d puts", len(pool.items))
 	}
 }
 
 // ─── putBytesCapped / putBufferCapped / putSpanMetaCapped ────────────────────
 
 func TestPutBytesCappedRespectsThreshold(t *testing.T) {
-	var pool sync.Pool
+	pool := &recordingPool{}
 	big := make([]byte, maxPooledBufBytes+1)
-	putBytesCapped(&pool, &big)
-	if pool.Get() != nil {
+	putBytesCapped(pool, &big)
+	if len(pool.items) != 0 {
 		t.Error("expected an oversized []byte buffer to be excluded from pooling")
 	}
 }
 
 func TestPutBytesCappedUnderThresholdIsPooled(t *testing.T) {
-	var pool sync.Pool
+	pool := &recordingPool{}
 	small := make([]byte, 0, 64)
-	putBytesCapped(&pool, &small)
-	if pool.Get() == nil {
+	putBytesCapped(pool, &small)
+	if len(pool.items) != 1 {
 		t.Error("expected a normally-sized []byte buffer to be pooled")
 	}
 }
 
 func TestPutBufferCappedRespectsThreshold(t *testing.T) {
-	var pool sync.Pool
+	pool := &recordingPool{}
 	var buf bytes.Buffer
 	buf.Grow(maxPooledBufBytes + 1)
-	putBufferCapped(&pool, &buf)
-	if pool.Get() != nil {
+	putBufferCapped(pool, &buf)
+	if len(pool.items) != 0 {
 		t.Error("expected an oversized bytes.Buffer to be excluded from pooling")
 	}
 }
 
 func TestPutSpanMetaCappedRespectsThreshold(t *testing.T) {
-	var pool sync.Pool
+	pool := &recordingPool{}
 	big := make([]spanMeta, 0, maxPooledSpanMetaCount+1)
-	putSpanMetaCapped(&pool, &big)
-	if pool.Get() != nil {
+	putSpanMetaCapped(pool, &big)
+	if len(pool.items) != 0 {
 		t.Error("expected an oversized []spanMeta buffer to be excluded from pooling")
 	}
 }

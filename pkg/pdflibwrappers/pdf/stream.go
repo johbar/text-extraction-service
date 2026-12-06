@@ -29,27 +29,38 @@ import (
 // this by simply not returning anything larger than a generous threshold to
 // the pool — it's just GC'd normally instead, and New() builds a fresh,
 // modestly-sized replacement next time a Get() misses.
+
+// pool is the Get/Put subset of sync.Pool used by pools. Fields are typed as
+// this interface rather than sync.Pool directly so tests can substitute a
+// deterministic implementation: sync.Pool may discard entries at any time
+// (and under -race drops roughly a quarter of Put calls), which makes
+// "did Close pool the grown buffer?" assertions flaky.
+type pool interface {
+	Get() any
+	Put(x any)
+}
+
 type pools struct {
 	// zlibBuf pools *bytes.Buffer used as the zlib output target.
-	zlibBuf sync.Pool
+	zlibBuf pool
 	// rowBuf pools []byte rows for PNG predictor un-filtering.
-	rowBuf sync.Pool
+	rowBuf pool
 	// textBuf pools []byte scratch buffers used by showString (non-streaming
 	// mode, i.e. ExtractText) to accumulate a single span's UTF-8 text.
-	textBuf sync.Pool
+	textBuf pool
 	// pageBuf pools *bytes.Buffer used to assemble a full page's text (by
 	// ExtractString, SpansToString, and WriteText). Reusing this across
 	// repeated calls (e.g. batch-processing many pages or documents) avoids
 	// re-growing a page-sized buffer from zero every time.
-	pageBuf sync.Pool
+	pageBuf pool
 	// arenaBuf pools []byte used as the shared text arena in streaming mode
 	// (ExtractString, WriteText): every span's decoded UTF-8 bytes are
 	// appended directly to this one buffer instead of each becoming an
 	// independent string allocation. Reused across pages/documents.
-	arenaBuf sync.Pool
+	arenaBuf pool
 	// metaBuf pools []spanMeta, the streaming-mode parallel array of
 	// position/length records (one per span) that accompanies arenaBuf.
-	metaBuf sync.Pool
+	metaBuf pool
 	// contentBuf pools []byte used as Page.content — the decoded,
 	// concatenated content stream a page's operators are tokenized from.
 	// Reused across pages within a document (and across documents, now that
@@ -61,25 +72,25 @@ type pools struct {
 	// into independently-owned buffers before they reach dispatch, and
 	// everything that survives past one process() call (TextSpan.Text, the
 	// streaming arena, csStrArena) is already an owned copy by that point.
-	contentBuf sync.Pool
+	contentBuf pool
 
 	// objCacheBuf pools map[int]Object — Document.objCache, the memoized
 	// table of resolved indirect objects.
-	objCacheBuf sync.Pool
+	objCacheBuf pool
 	// stmCacheBuf pools map[int]*objStream — Document.stmCache, the
 	// memoized table of decoded ObjStm (compressed object stream) contents.
-	stmCacheBuf sync.Pool
+	stmCacheBuf pool
 	// xrefEntriesBuf pools map[int]*xrefEntry — Document.xref.entries, the
 	// object-number-to-file-offset table built once when a document is
 	// opened. Document.Close() clears and returns all three maps here.
-	xrefEntriesBuf sync.Pool
+	xrefEntriesBuf pool
 
 	// fontMapBuf pools map[Name]*Font — Page.fonts, the page-local cache
 	// mapping a content stream's font resource name (e.g. "F1") to its
 	// loaded *Font. Cleared and returned by Page.Close(), and also used for
 	// the temporary, page-local font map that doXObject swaps in while
 	// processing a Form XObject with its own /Font resources.
-	fontMapBuf sync.Pool
+	fontMapBuf pool
 }
 
 // maxPooledBufBytes bounds how large a []byte or *bytes.Buffer can be and
@@ -102,17 +113,17 @@ var sharedPools = newPoolSet()
 
 func newPoolSet() *pools {
 	return &pools{
-		zlibBuf:        sync.Pool{New: func() any { return new(bytes.Buffer) }},
-		rowBuf:         sync.Pool{New: func() any { b := make([]byte, 0, 4096); return &b }},
-		textBuf:        sync.Pool{New: func() any { b := make([]byte, 0, 64); return &b }},
-		pageBuf:        sync.Pool{New: func() any { return new(bytes.Buffer) }},
-		arenaBuf:       sync.Pool{New: func() any { b := make([]byte, 0, 8192); return &b }},
-		metaBuf:        sync.Pool{New: func() any { m := make([]spanMeta, 0, 512); return &m }},
-		contentBuf:     sync.Pool{New: func() any { b := make([]byte, 0, 8192); return &b }},
-		objCacheBuf:    sync.Pool{New: func() any { return make(map[int]Object, 256) }},
-		stmCacheBuf:    sync.Pool{New: func() any { return make(map[int]*objStream, 32) }},
-		xrefEntriesBuf: sync.Pool{New: func() any { return make(map[int]*xrefEntry, 512) }},
-		fontMapBuf:     sync.Pool{New: func() any { return make(map[Name]*Font, 8) }},
+		zlibBuf:        &sync.Pool{New: func() any { return new(bytes.Buffer) }},
+		rowBuf:         &sync.Pool{New: func() any { b := make([]byte, 0, 4096); return &b }},
+		textBuf:        &sync.Pool{New: func() any { b := make([]byte, 0, 64); return &b }},
+		pageBuf:        &sync.Pool{New: func() any { return new(bytes.Buffer) }},
+		arenaBuf:       &sync.Pool{New: func() any { b := make([]byte, 0, 8192); return &b }},
+		metaBuf:        &sync.Pool{New: func() any { m := make([]spanMeta, 0, 512); return &m }},
+		contentBuf:     &sync.Pool{New: func() any { b := make([]byte, 0, 8192); return &b }},
+		objCacheBuf:    &sync.Pool{New: func() any { return make(map[int]Object, 256) }},
+		stmCacheBuf:    &sync.Pool{New: func() any { return make(map[int]*objStream, 32) }},
+		xrefEntriesBuf: &sync.Pool{New: func() any { return make(map[int]*xrefEntry, 512) }},
+		fontMapBuf:     &sync.Pool{New: func() any { return make(map[Name]*Font, 8) }},
 	}
 }
 
@@ -121,9 +132,18 @@ func newPoolSet() *pools {
 // construction code reads the same regardless of pool scoping.
 func newPools() *pools { return sharedPools }
 
+// poolPutter is the subset of *sync.Pool the capped put helpers need. It is
+// an interface only so tests can observe puts deterministically: sync.Pool
+// deliberately drops entries (and, under -race, drops roughly a quarter of
+// Put calls), so asserting "this value was pooled" directly against a real
+// sync.Pool is inherently flaky.
+type poolPutter interface {
+	Put(x any)
+}
+
 // putBytesCapped returns ptr to pool unless its capacity exceeds
 // maxPooledBufBytes, in which case it's left for the GC instead.
-func putBytesCapped(pool *sync.Pool, ptr *[]byte) {
+func putBytesCapped(pool poolPutter, ptr *[]byte) {
 	if cap(*ptr) > maxPooledBufBytes {
 		return
 	}
@@ -131,7 +151,7 @@ func putBytesCapped(pool *sync.Pool, ptr *[]byte) {
 }
 
 // putBufferCapped is putBytesCapped's *bytes.Buffer counterpart.
-func putBufferCapped(pool *sync.Pool, buf *bytes.Buffer) {
+func putBufferCapped(pool poolPutter, buf *bytes.Buffer) {
 	if buf.Cap() > maxPooledBufBytes {
 		return
 	}
@@ -139,7 +159,7 @@ func putBufferCapped(pool *sync.Pool, buf *bytes.Buffer) {
 }
 
 // putSpanMetaCapped is putBytesCapped's []spanMeta counterpart.
-func putSpanMetaCapped(pool *sync.Pool, ptr *[]spanMeta) {
+func putSpanMetaCapped(pool poolPutter, ptr *[]spanMeta) {
 	if cap(*ptr) > maxPooledSpanMetaCount {
 		return
 	}
@@ -156,7 +176,7 @@ func putSpanMetaCapped(pool *sync.Pool, ptr *[]spanMeta) {
 // exactly the kind of homogeneous, single-type-parameter reuse generics are
 // well suited for, as opposed to the heterogeneous Object interface model
 // (see the earlier design discussion on why generics can't help there).
-func putMapCapped[K comparable, V any](pool *sync.Pool, m map[K]V) {
+func putMapCapped[K comparable, V any](pool poolPutter, m map[K]V) {
 	if len(m) > maxPooledMapEntries {
 		return
 	}
@@ -293,17 +313,17 @@ func flateDecode(data []byte, parm Dict, p *pools) ([]byte, error) {
 	// io.ErrUnexpectedEOF is common in real-world PDFs with truncated streams;
 	// treat it as a soft error — return whatever we decoded.
 	if copyErr != nil && copyErr != io.ErrUnexpectedEOF {
-		putBufferCapped(&p.zlibBuf, buf)
+		putBufferCapped(p.zlibBuf, buf)
 		return nil, fmt.Errorf("inflate: %w", copyErr)
 	}
 	if buf.Len() > maxFlateOutputBytes {
-		putBufferCapped(&p.zlibBuf, buf)
+		putBufferCapped(p.zlibBuf, buf)
 		return nil, fmt.Errorf("inflate: output exceeds %d bytes", maxFlateOutputBytes)
 	}
 
 	out := make([]byte, buf.Len())
 	copy(out, buf.Bytes())
-	putBufferCapped(&p.zlibBuf, buf)
+	putBufferCapped(p.zlibBuf, buf)
 
 	// Apply PNG predictor if requested.
 	if parm != nil {
@@ -417,7 +437,7 @@ func pngPredictor(data []byte, parm Dict, p *pools) ([]byte, error) {
 		copy(prev, dst)
 	}
 
-	putBytesCapped(&p.rowBuf, prevPtr)
+	putBytesCapped(p.rowBuf, prevPtr)
 	return out, nil
 }
 

@@ -68,11 +68,11 @@ func (pg *Page) Ref() Ref { return pg.ref }
 func (pg *Page) Close() error {
 	if pg.contentBufPtr != nil {
 		*pg.contentBufPtr = pg.content[:0]
-		putBytesCapped(&pg.doc.pools.contentBuf, pg.contentBufPtr)
+		putBytesCapped(pg.doc.pools.contentBuf, pg.contentBufPtr)
 		pg.contentBufPtr = nil
 	}
 	if pg.fonts != nil {
-		putMapCapped(&pg.doc.pools.fontMapBuf, pg.fonts)
+		putMapCapped(pg.doc.pools.fontMapBuf, pg.fonts)
 		pg.fonts = nil
 	}
 	pg.content = nil
@@ -104,7 +104,7 @@ func (pg *Page) ensureContent() (err error) {
 		// A failed load must not be cached as success: the next call would
 		// otherwise process a partial content buffer and look like it worked.
 		*bufPtr = (*bufPtr)[:0]
-		putBytesCapped(&pg.doc.pools.contentBuf, bufPtr)
+		putBytesCapped(pg.doc.pools.contentBuf, bufPtr)
 		pg.contentBufPtr = nil
 		pg.content = nil
 	}()
@@ -438,8 +438,8 @@ func (pg *Page) ExtractString(opts ...ExtractionOptions) (string, error) {
 
 	if err := ex.processStreaming(pg.content); err != nil {
 		*arenaPtr, *metaPtr = ex.arena[:0], ex.meta[:0]
-		putBytesCapped(&pg.doc.pools.arenaBuf, arenaPtr)
-		putSpanMetaCapped(&pg.doc.pools.metaBuf, metaPtr)
+		putBytesCapped(pg.doc.pools.arenaBuf, arenaPtr)
+		putSpanMetaCapped(pg.doc.pools.metaBuf, metaPtr)
 		return "", err
 	}
 	pg.applyStructTreeOrder(ex)
@@ -448,11 +448,11 @@ func (pg *Page) ExtractString(opts ...ExtractionOptions) (string, error) {
 	buf.Reset()
 	writeAssembledArena(buf, ex.arena, ex.meta, pg.preserveContentOrder(ex))
 	s := buf.String() // one copy-out for the whole page — unavoidable given the string return type
-	putBufferCapped(&pg.doc.pools.pageBuf, buf)
+	putBufferCapped(pg.doc.pools.pageBuf, buf)
 
 	*arenaPtr, *metaPtr = ex.arena[:0], ex.meta[:0]
-	putBytesCapped(&pg.doc.pools.arenaBuf, arenaPtr)
-	putSpanMetaCapped(&pg.doc.pools.metaBuf, metaPtr)
+	putBytesCapped(pg.doc.pools.arenaBuf, arenaPtr)
+	putSpanMetaCapped(pg.doc.pools.metaBuf, metaPtr)
 	return s, nil
 }
 
@@ -492,8 +492,8 @@ func (pg *Page) WriteText(w io.Writer, opts ...ExtractionOptions) (int64, error)
 
 	defer func() {
 		*arenaPtr, *metaPtr = ex.arena[:0], ex.meta[:0]
-		putBytesCapped(&pg.doc.pools.arenaBuf, arenaPtr)
-		putSpanMetaCapped(&pg.doc.pools.metaBuf, metaPtr)
+		putBytesCapped(pg.doc.pools.arenaBuf, arenaPtr)
+		putSpanMetaCapped(pg.doc.pools.metaBuf, metaPtr)
 	}()
 
 	if err := ex.processStreaming(pg.content); err != nil {
@@ -508,6 +508,6 @@ func (pg *Page) WriteText(w io.Writer, opts ...ExtractionOptions) (int64, error)
 	buf.Reset()
 	writeAssembledArena(buf, ex.arena, ex.meta, pg.preserveContentOrder(ex))
 	n, err := w.Write(buf.Bytes())
-	putBufferCapped(&pg.doc.pools.pageBuf, buf)
+	putBufferCapped(pg.doc.pools.pageBuf, buf)
 	return int64(n), err
 }
