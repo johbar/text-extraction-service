@@ -445,6 +445,30 @@ lookup:
 	if len(name) == 1 && name[0] >= 0x20 && name[0] < 0x7F {
 		return rune(name[0])
 	}
+	// Some PDF generators use custom glyph names like "C252" (letter prefix
+	// followed by a decimal Unicode code point) for glyphs without standard
+	// Adobe Glyph List names. Try parsing as [A-Za-z]+\d+.
+	// e.g. see https://dserver.bundestag.de/btd/16/077/1607707.pdf
+	if len(name) >= 2 {
+		alphaEnd := 0
+		for alphaEnd < len(name) && ((name[alphaEnd] >= 'A' && name[alphaEnd] <= 'Z') || (name[alphaEnd] >= 'a' && name[alphaEnd] <= 'z')) {
+			alphaEnd++
+		}
+		if alphaEnd > 0 && alphaEnd < len(name) {
+			var v rune
+			allDigits := true
+			for _, c := range name[alphaEnd:] {
+				if c < '0' || c > '9' {
+					allDigits = false
+					break
+				}
+				v = v*10 + rune(c-'0')
+			}
+			if allDigits && v >= 0x20 && v <= 0x10FFFF {
+				return v
+			}
+		}
+	}
 	return 0
 }
 
