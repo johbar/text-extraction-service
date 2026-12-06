@@ -198,6 +198,11 @@ func buildMCFrame(tag Name, props Dict, mcidMap map[int]string) mcFrame {
 	if at, ok := props[Name("ActualText")]; ok {
 		f.hasActualText = true
 		f.actualText = pdfStringToUnicode(at)
+		if f.actualText == "" || f.actualText == "\u00ad" {
+			// An empty or soft-hyphen ActualText suppresses nothing — fall
+			// through to normal glyph extraction so the content isn't lost.
+			f.hasActualText = false
+		}
 	}
 
 	// 2. Structure tree ActualText looked up by /MCID.
@@ -205,6 +210,10 @@ func buildMCFrame(tag Name, props Dict, mcidMap map[int]string) mcFrame {
 		if text, found := mcidMap[f.mcid]; found {
 			f.hasActualText = true
 			f.actualText = text
+			if f.actualText == "" || f.actualText == "\u00ad" {
+				// Same as above: empty or soft-hyphen ActualText means no suppression.
+				f.hasActualText = false
+			}
 		}
 	}
 
