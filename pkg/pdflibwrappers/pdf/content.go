@@ -1088,12 +1088,12 @@ const (
 	minRowsForColumnDetection = 8
 
 	// gutterEmptyThreshold is how empty (as a fraction of content rows) an
-	// X-bucket must be to count as part of a gutter. 0.85 tolerates a
-	// modest number of rows that legitimately cross the gutter — a title,
-	// a full-width caption, an unusually long justified line — without
-	// losing the gutter signal, while still requiring the large majority
-	// of rows to respect the column boundary.
-	gutterEmptyThreshold = 0.85
+	// X-bucket must be to count as part of a gutter. 0.80 tolerates the
+	// cross-column headings, headers, and footers that occasionally span a
+	// gutter in two-column layouts — these typically affect well under a
+	// fifth of rows — while still requiring the large majority of rows to
+	// respect the column boundary.
+	gutterEmptyThreshold = 0.80
 
 	// minGutterWidthFactor sets the minimum accepted gutter width as a
 	// multiple of average font size. The existing inter-word gap
@@ -1306,15 +1306,52 @@ func bandIndex(bounds []float64, x float64) int {
 // which starts well inside one column — is still attributed entirely to
 // that column, a deliberate simplification: see this section's opening
 // comment for the layouts it doesn't handle).
-func rowIsFullWidth(row rowSpans, bounds []float64) (fullWidth bool, band int) {
+//
+// A row is "full width" — i.e. a page-wide interruption such as a header,
+// footer, or cross-column heading — in either of these cases:
+//
+//   1. It spans nearly the full page width (from within ~2×avgFontSize of
+//      pageMinX to within ~2×avgFontSize of pageMaxX). Internal gaps don't
+//      matter; the row is a single line that happens to have wide spacing
+//      (e.g. a header with a centered page number).
+//
+//   2. Its spans form a continuous line across column bands (no gap larger
+//      than avgFontSize between the last span of one band and the first
+//      span of the next). This catches cross-column headings that don't
+//      span the full page width but flow continuously from one column to
+//      the next.
+//
+// If neither applies and the row has spans in different bands separated by
+// a significant gap, they are separate column text lines drawn at the same
+// Y (e.g. a two-column page where column 1 has a name and column 2 has a
+// question on the same line), and the row is attributed to the band of its
+// leftmost span. E.g. https://dserver.bundestag.de/btd/16/077/1607707.pdf
+func rowIsFullWidth(row rowSpans, bounds []float64, pageMinX, pageMaxX, avgFontSize float64) (fullWidth bool, band int) {
 	if len(row.xs) == 0 {
 		return false, 0
 	}
 	band = bandIndex(bounds, row.xs[0])
-	for _, x := range row.xs[1:] {
+
+	// Case 1: the row spans nearly the full page width — a header, footer,
+	// or cross-column heading that happens to have internal gaps.
+	fullWidthTol := avgFontSize * 2
+	if row.xs[0] <= pageMinX+fullWidthTol && row.endXs[len(row.endXs)-1] >= pageMaxX-fullWidthTol {
+		return true, 0
+	}
+
+	// Case 2: spans form a continuous line across bands. A significant gap
+	// between band-crossing spans means they are separate column lines at
+	// the same Y, not a page-wide interruption.
+	prevEndX := row.endXs[0]
+	for i := 1; i < len(row.xs); i++ {
+		x := row.xs[i]
 		if bandIndex(bounds, x) != band {
+			if x-prevEndX > avgFontSize {
+				return false, band
+			}
 			return true, 0
 		}
+		prevEndX = row.endXs[i]
 	}
 	return false, band
 }
@@ -1403,14 +1440,31 @@ func assembleColumnsSpans(buf *bytes.Buffer, sorted []TextSpan, rowRanges [][2]i
 	}
 
 	for i, rr := range rowRanges {
+		row := rows[i]
 		rowSlice := sorted[rr[0]:rr[1]]
-		full, band := rowIsFullWidth(rows[i], bounds)
+		full, _ := rowIsFullWidth(row, bounds, pageMinX, pageMaxX, avgFontSize)
 		if full {
 			flush()
 			emit(rowSlice)
 			continue
 		}
-		colBuf[band] = append(colBuf[band], rowSlice...)
+		// Split the row into per-column groups at large gaps between
+		// spans. A non-full-width row may still contain spans from
+		// multiple columns (e.g. a two-column page where column 1 has a
+		// name and column 2 has a question on the same line). Splitting
+		// at gaps larger than avgFontSize sends each column's text to
+		// its own buffer for column-by-column assembly.
+		groupStart := 0
+		for j := 1; j <= len(row.xs); j++ {
+			if j == len(row.xs) || row.xs[j]-row.endXs[j-1] > avgFontSize {
+				group := rowSlice[groupStart:j]
+				if len(group) > 0 {
+					gBand := bandIndex(bounds, row.xs[groupStart])
+					colBuf[gBand] = append(colBuf[gBand], group...)
+				}
+				groupStart = j
+			}
+		}
 	}
 	flush()
 	return true
@@ -1468,14 +1522,31 @@ func assembleColumnsArena(buf *bytes.Buffer, arena []byte, sorted []spanMeta, ro
 	}
 
 	for i, rr := range rowRanges {
+		row := rows[i]
 		rowSlice := sorted[rr[0]:rr[1]]
-		full, band := rowIsFullWidth(rows[i], bounds)
+		full, _ := rowIsFullWidth(row, bounds, pageMinX, pageMaxX, avgFontSize)
 		if full {
 			flush()
 			emit(rowSlice)
 			continue
 		}
-		colBuf[band] = append(colBuf[band], rowSlice...)
+		// Split the row into per-column groups at large gaps between
+		// spans. A non-full-width row may still contain spans from
+		// multiple columns (e.g. a two-column page where column 1 has a
+		// name and column 2 has a question on the same line). Splitting
+		// at gaps larger than avgFontSize sends each column's text to
+		// its own buffer for column-by-column assembly.
+		groupStart := 0
+		for j := 1; j <= len(row.xs); j++ {
+			if j == len(row.xs) || row.xs[j]-row.endXs[j-1] > avgFontSize {
+				group := rowSlice[groupStart:j]
+				if len(group) > 0 {
+					gBand := bandIndex(bounds, row.xs[groupStart])
+					colBuf[gBand] = append(colBuf[gBand], group...)
+				}
+				groupStart = j
+			}
+		}
 	}
 	flush()
 	return true
