@@ -1663,5 +1663,28 @@ func glyphToRune(name string) (rune, bool) {
 			return rune(val), true
 		}
 	}
+	// Some PDF generators use custom glyph names like "C252" (letter prefix
+	// followed by a decimal Unicode code point) for glyphs without standard
+	// Adobe Glyph List names. Try parsing as [A-Za-z]+\d+.
+	if len(name) >= 2 {
+		alphaEnd := 0
+		for alphaEnd < len(name) && ((name[alphaEnd] >= 'A' && name[alphaEnd] <= 'Z') || (name[alphaEnd] >= 'a' && name[alphaEnd] <= 'z')) {
+			alphaEnd++
+		}
+		if alphaEnd > 0 && alphaEnd < len(name) {
+			var v rune
+			allDigits := true
+			for _, c := range name[alphaEnd:] {
+				if c < '0' || c > '9' {
+					allDigits = false
+					break
+				}
+				v = v*10 + rune(c-'0')
+			}
+			if allDigits && v >= 0x20 && v <= 0x10FFFF {
+				return v, true
+			}
+		}
+	}
 	return 0, false
 }
