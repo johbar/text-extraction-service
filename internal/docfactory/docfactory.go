@@ -53,6 +53,13 @@ func (d *PooledDoc) HasNewlines() bool {
 	return d.Document.HasNewlines()
 }
 
+func (d *PooledDoc) OCRImages(page int) ([]io.Reader, error) {
+	if source, ok := d.Document.(cache.OCRImageSource); ok {
+		return source.OCRImages(page)
+	}
+	return nil, errors.ErrUnsupported
+}
+
 func New(tesconfig *config.TesConfig, logger *slog.Logger) *DocFactory {
 	exe, _ := os.Executable()
 	if logger == nil {

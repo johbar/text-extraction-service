@@ -13,37 +13,94 @@ import (
 
 const readmeOcrPath = "../../pkg/pdflibwrappers/testdata/readme.pdf"
 
+// noPDFSource makes a second PDF open fail if a backend unexpectedly falls back.
+type noPDFSource struct {
+	cache.Document
+	cache.OCRImageSource
+}
+
+func (noPDFSource) Data() *[]byte { panic("unexpected PDF data access") }
+func (noPDFSource) Path() string  { panic("unexpected PDF path access") }
+
 func TestWriteTextOrRunOcr(t *testing.T) {
+	if !tesswrap.Initialized {
+		t.Skip("tesseract is not available")
+	}
+	oldLanguages := tesswrap.Languages
+	tesswrap.Languages = "eng"
+	t.Cleanup(func() { tesswrap.Languages = oldLanguages })
+
+	for _, backend := range []string{"pdfium", "pdfcpu", "native"} {
+		t.Run(backend, func(t *testing.T) {
+			t.Setenv("TES_PDF_LIB_NAME", backend)
+			conf, err := config.NewTesConfigFromEnv()
+			if err != nil {
+				t.Fatal(err)
+			}
+			df := docfactory.New(conf, nil)
+			extract := New(conf, df, &cache.NopCache{}, nil, nil)
+			f, err := os.Open(readmeOcrPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			doc, err := df.NewDocFromStream(f, -1, readmeOcrPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if path := doc.Path(); path != "" && path != readmeOcrPath {
+				defer os.Remove(path)
+			}
+			defer doc.Close()
+
+			source, ok := doc.(cache.OCRImageSource)
+			if !ok {
+				t.Fatalf("backend %s does not provide OCR images", backend)
+			}
+			doc = noPDFSource{Document: doc, OCRImageSource: source}
+			var output strings.Builder
+			if err := extract.WriteTextOrRunOcr(doc, &output, readmeOcrPath); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(output.String(), "extracting and storing textual content") {
+				t.Fatalf("expected OCR text from the scanned page, got %q", output.String())
+			}
+		})
+	}
+}
+
+type missingOCRSource struct {
+	cache.Document
+	pathChecks int
+}
+
+func (*missingOCRSource) Pages() int              { return 2 }
+func (*missingOCRSource) Text(int) (string, bool) { return "page text", true }
+func (*missingOCRSource) Data() *[]byte           { return nil }
+func (d *missingOCRSource) Path() string {
+	d.pathChecks++
+	return ""
+}
+
+func TestWriteTextOrRunOcrPreservesTextAfterFallbackFailure(t *testing.T) {
+	oldInitialized := tesswrap.Initialized
+	tesswrap.Initialized = true
+	t.Cleanup(func() { tesswrap.Initialized = oldInitialized })
+
 	conf, err := config.NewTesConfigFromEnv()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !tesswrap.Initialized {
-		t.Skip("tesseract is not available")
-	}
-	tesswrap.Languages = "eng"
-	df := docfactory.New(conf, nil)
-	extract := New(conf, df, &cache.NopCache{}, nil, nil)
-	f, err := os.Open(readmeOcrPath)
-	if err != nil {
-		panic(err)
-	}
-	defer f.Close()
-	doc, err := df.NewDocFromStream(f, -1, readmeOcrPath)
-	if err != nil {
+	extract := New(conf, nil, &cache.NopCache{}, nil, nil)
+	doc := new(missingOCRSource)
+	var output strings.Builder
+	if err := extract.WriteTextOrRunOcr(doc, &output, "missing source"); err != nil {
 		t.Fatal(err)
 	}
-	var sb strings.Builder
-	err = extract.WriteTextOrRunOcr(doc, &sb, readmeOcrPath)
-	if err != nil {
-		t.Error(err)
+	if got := output.String(); got != "page text\npage text\n" {
+		t.Errorf("unexpected output %q", got)
 	}
-	t.Log(sb.String())
-	if sb.Len() < 100 {
-		t.Error("expected more text as a result of OCR")
-	}
-	if len(doc.Path()) > 0 {
-		// temp file
-		os.Remove(doc.Path())
+	if doc.pathChecks != 1 {
+		t.Errorf("fallback tried to open the document %d times, want 1", doc.pathChecks)
 	}
 }

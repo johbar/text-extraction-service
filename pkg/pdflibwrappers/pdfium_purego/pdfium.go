@@ -109,6 +109,7 @@ func InitLib(path string) (string, error) {
 	purego.RegisterLibFunc(&FPDFPage_GetObject, lib, "FPDFPage_GetObject")
 	purego.RegisterLibFunc(&FPDFPageObj_GetType, lib, "FPDFPageObj_GetType")
 	purego.RegisterLibFunc(&FPDFImageObj_GetImageDataDecoded, lib, "FPDFImageObj_GetImageDataDecoded")
+	ocrRenderer = loadOCRRenderer(lib)
 
 	purego.RegisterLibFunc(&FPDFText_LoadPage, lib, "FPDFText_LoadPage")
 	purego.RegisterLibFunc(&FPDFText_ClosePage, lib, "FPDFText_ClosePage")

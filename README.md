@@ -184,7 +184,10 @@ All you need to do is:
 4. Optionally set `TESS_PREFIX` if you have installed the language models in a custom path.
 
 If there is no text found on a PDF page and Tesseract is available TES will look for images on that page.
-It will then extract these images in-memory and pipe them to the Tesseract CLI.
+PDFium renders the candidate page in memory at up to 300 DPI, with a maximum of 4096 pixels per side.
+The pdfcpu backend extracts embedded images from its open document. The native backend extracts JPEG and uncompressed or Flate-compressed grayscale and 8-bit RGB images directly.
+For other backends or image formats the native backend cannot handle, TES falls back to pdfcpu image extraction.
+TES passes the resulting images to Tesseract.
 The output is then streamed back to TES or rather the client (after dehyphenation and compaction).
 
 This means: If there is a mixture of text and images on a page, no OCR at all is being performed.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/johbar/text-extraction-service/v4/internal/cache"
 	"github.com/johbar/text-extraction-service/v4/internal/pdfdateparser"
+	"github.com/johbar/text-extraction-service/v4/internal/pdfproc"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/validate"
@@ -123,6 +124,11 @@ func (d *Document) Text(i int) (string, bool) {
 	defer text.Close()
 	_, _ = text.WriteRune('\n')
 	return text.String(), len(imgs) > 0
+}
+
+// OCRImages extracts images from the existing optimized PDF context.
+func (d *Document) OCRImages(page int) ([]io.Reader, error) {
+	return pdfproc.GetImages(&d.ctx, page)
 }
 
 func (d *Document) StreamText(w io.Writer) error {

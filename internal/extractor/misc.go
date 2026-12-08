@@ -1,11 +1,13 @@
 package extractor
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"runtime/debug"
 	"strings"
+	"sync"
 
 	"encoding/json/v2"
 
@@ -17,50 +19,35 @@ import (
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 )
 
-func (e *Extractor) parseForOcrOnce(d cache.Document, ctx *model.Context, origin string) (*model.Context, error) {
-	if ctx != nil {
-		return ctx, nil
-	}
-	e.log.Debug("Parsing PDF with pdfcpu for image extraction", "origin", origin)
-	if len(d.Path()) == 0 {
-		return pdfproc.ParseForImageExtraction(*d.Data())
-	} else {
-		return pdfproc.ParsePathForImageExtraction(d.Path())
-	}
-}
-
 func (e *Extractor) WriteTextOrRunOcr(d cache.Document, w io.Writer, origin string) error {
-	var ctx *model.Context
-	var err error
 	if d.Pages() < 1 {
 		return d.StreamText(w)
 	}
+	source, _ := d.(cache.OCRImageSource)
+	openFallback := sync.OnceValues(func() (*model.Context, error) {
+		e.log.Debug("Parsing PDF with pdfcpu for image extraction", "origin", origin)
+		if path := d.Path(); path != "" {
+			return pdfproc.ParsePathForImageExtraction(path)
+		}
+		if data := d.Data(); data != nil {
+			return pdfproc.ParseForImageExtraction(*data)
+		}
+		return nil, errors.New("document has no PDF data or path")
+	})
 	for i := range d.Pages() {
 		text, hasImages := d.Text(i)
 		if len(text) < 200 && hasImages && tesswrap.Initialized {
-			ctx, err = e.parseForOcrOnce(d, ctx, origin)
+			images, err := ocrImages(source, openFallback, i)
 			if err != nil {
-				e.log.Error("pdfcpu failed", "err", err, "origin", origin)
-				continue
-			}
-			images, err := pdfproc.GetImages(ctx, i)
-			if err != nil {
-				e.log.Error("Extracting images failed", "err", err, "origin", origin)
-				continue
-			}
-			if len(images) < 1 {
-				e.log.Warn("No image found.", "origin", origin, "page", i)
+				e.log.Error("Getting OCR images failed", "err", err, "origin", origin, "page", i)
 			}
 			for _, img := range images {
-				e.log.Info("Image found. Starting OCR", "origin", origin, "page", i, "type", img.FileType, "name", img.Name)
 				ocrText, err := tesswrap.ImageReaderToText(img)
 				if err != nil {
-					e.log.Error("Tesseract failed", "err", err, "origin", origin, "page", i, "imgName", img.Name)
-					// we don't return that error, because we don't want to abort/fail the processing
+					e.log.Error("Tesseract failed", "err", err, "origin", origin, "page", i)
 					continue
 				}
-				if _, err := w.Write([]byte(ocrText)); err != nil {
-					e.log.Error("writing OCRed text to output", "err", err)
+				if _, err := io.WriteString(w, ocrText); err != nil {
 					return err
 				}
 			}
@@ -74,6 +61,20 @@ func (e *Extractor) WriteTextOrRunOcr(d cache.Document, w io.Writer, origin stri
 		}
 	}
 	return nil
+}
+
+func ocrImages(source cache.OCRImageSource, openFallback func() (*model.Context, error), page int) ([]io.Reader, error) {
+	if source != nil {
+		images, err := source.OCRImages(page)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			return images, err
+		}
+	}
+	ctx, err := openFallback()
+	if err != nil {
+		return nil, err
+	}
+	return pdfproc.GetImages(ctx, page)
 }
 
 // PrintMetadataAndTextToStdout prints a file's metadata (as JSON) on the first line, followed by the file's text content.
