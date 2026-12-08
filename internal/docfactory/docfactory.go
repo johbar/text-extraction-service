@@ -34,6 +34,7 @@ type DocFactory struct {
 	pool             *mmappool.Mempool
 	executable       string
 	pdfImpl          pdfImplementation
+	ocrEnabled       bool
 	MaxInMemoryBytes uint64
 	MaxFileSizeBytes uint64
 }
@@ -67,6 +68,7 @@ func New(tesconfig *config.TesConfig, logger *slog.Logger) *DocFactory {
 	}
 	df := &DocFactory{
 		MaxInMemoryBytes: tesconfig.MaxInMemoryBytes,
+		ocrEnabled:       tesconfig.OCREnabled,
 		MaxFileSizeBytes: tesconfig.MaxFileSizeBytes,
 		log:              logger,
 		executable:       exe,
@@ -205,7 +207,7 @@ func (df *DocFactory) NewFromBytes(data []byte, origin string) (cache.Document, 
 	case "application/x-ole-storage":
 		return docparser.NewFromBytes(data)
 	}
-	if tesswrap.Initialized && strings.HasPrefix(mtype.String(), "image/") {
+	if df.ocrEnabled && tesswrap.Initialized && strings.HasPrefix(mtype.String(), "image/") {
 		return imageparser.NewFromBytes(data, mtype.Extension()), nil
 	}
 	// returning a part of the content in case of errors helps with debugging webservers that return 2xx with an error message in the body
@@ -236,7 +238,7 @@ func (df *DocFactory) NewFromPath(path, origin string) (cache.Document, error) {
 	case "application/x-ole-storage":
 		return docparser.Open(path)
 	}
-	if tesswrap.Initialized && strings.HasPrefix(mtype.String(), "image/") {
+	if df.ocrEnabled && tesswrap.Initialized && strings.HasPrefix(mtype.String(), "image/") {
 		return imageparser.Open(path, mtype.Extension()), nil
 	}
 	// returning a part of the content in case of errors helps with debugging webservers that return 2xx with an error message in the body

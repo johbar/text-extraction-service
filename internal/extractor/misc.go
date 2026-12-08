@@ -36,7 +36,7 @@ func (e *Extractor) WriteTextOrRunOcr(d cache.Document, w io.Writer, origin stri
 	})
 	for i := range d.Pages() {
 		text, hasImages := d.Text(i)
-		if len(text) < 200 && hasImages && tesswrap.Initialized {
+		if e.tesConfig.OCREnabled && len(text) < 200 && hasImages && tesswrap.Initialized {
 			images, err := ocrImages(source, openFallback, i)
 			if err != nil {
 				e.log.Error("Getting OCR images failed", "err", err, "origin", origin, "page", i)
@@ -151,7 +151,7 @@ func (e *Extractor) LogAndFixConfigIssues() {
 		e.log.Debug("GOMEMLIMIT", "Bytes", debug.SetMemoryLimit(-1), "MBytes", debug.SetMemoryLimit(-1)/1024/1024)
 	}
 
-	if tesswrap.Initialized {
+	if e.tesConfig.OCREnabled && tesswrap.Initialized {
 		if tessOk, whyNot := tesswrap.TesseractConfigOk(); !tessOk {
 			e.log.Warn("Language config is invalid. Tesseract will be disabled.", "reason", whyNot)
 			tesswrap.Initialized = false

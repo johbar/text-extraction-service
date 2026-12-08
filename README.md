@@ -173,6 +173,8 @@ NOTE: If PDFium is available in a standard system path or at path specified by `
 
 ## OCR (experimental)
 
+Set `TES_OCR_ENABLED=false` to skip OCR on PDF pages and disable standalone image extraction.
+
 If you want to process image files or scanned PDFs TES got you covered.
 All you need to do is:
 
@@ -325,6 +327,7 @@ Configuration happens through environment variables only.
 | `TES_MAX_IN_MEMORY`                   | Maximum size a file may have to be processed in-memory. Is a file larger, it will be downloaded to `$TMP`. Default: `2MiB`                                                                     |
 | `TES_MAX_FILE_SIZE`                   | Maximum size a file may have to be processed. Larger files will be discarded. Default `300MiB`                                                                                                 |
 | `TES_HTTP_CLIENT_DISABLE_COMPRESSION` | Disable `Accept-Encoding: gzip` header in outgoing HTTP Requests. Default: `false`                                                                                                             |
+| `TES_OCR_ENABLED`                      | Enable OCR on PDF pages and standalone images. Default: `true` |
 | `TES_TESSERACT_LANGS`                 | Set languages for Tesseract OCR as a list of 3-letter codes or script identifiers, separated by `+`. Default: `Latin` = all languages with latin script                                        |
 | `TES_LOG_LEVEL`                       | Sets the log level. Options (case-insensitive): `info` (default), `debug`, `warn`, `error`                                                                                                     |
 | `TES_DEBUG`                           | Adds source info to each log line. Default: `false`                                                                                                                                            |

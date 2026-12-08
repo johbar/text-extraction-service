@@ -23,6 +23,7 @@ func (noPDFSource) Data() *[]byte { panic("unexpected PDF data access") }
 func (noPDFSource) Path() string  { panic("unexpected PDF path access") }
 
 func TestWriteTextOrRunOcr(t *testing.T) {
+	t.Setenv("TES_OCR_ENABLED", "true")
 	if !tesswrap.Initialized {
 		t.Skip("tesseract is not available")
 	}
@@ -82,25 +83,37 @@ func (d *missingOCRSource) Path() string {
 	return ""
 }
 
-func TestWriteTextOrRunOcrPreservesTextAfterFallbackFailure(t *testing.T) {
+func TestWriteTextOrRunOcrPreservesTextWhenOCRIsSkipped(t *testing.T) {
 	oldInitialized := tesswrap.Initialized
 	tesswrap.Initialized = true
 	t.Cleanup(func() { tesswrap.Initialized = oldInitialized })
 
-	conf, err := config.NewTesConfigFromEnv()
-	if err != nil {
-		t.Fatal(err)
-	}
-	extract := New(conf, nil, &cache.NopCache{}, nil, nil)
-	doc := new(missingOCRSource)
-	var output strings.Builder
-	if err := extract.WriteTextOrRunOcr(doc, &output, "missing source"); err != nil {
-		t.Fatal(err)
-	}
-	if got := output.String(); got != "page text\npage text\n" {
-		t.Errorf("unexpected output %q", got)
-	}
-	if doc.pathChecks != 1 {
-		t.Errorf("fallback tried to open the document %d times, want 1", doc.pathChecks)
+	for _, tc := range []struct {
+		name      string
+		enabled   string
+		wantOpens int
+	}{
+		{name: "failed fallback", enabled: "true", wantOpens: 1},
+		{name: "OCR disabled", enabled: "false", wantOpens: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TES_OCR_ENABLED", tc.enabled)
+			conf, err := config.NewTesConfigFromEnv()
+			if err != nil {
+				t.Fatal(err)
+			}
+			extract := New(conf, nil, &cache.NopCache{}, nil, nil)
+			doc := new(missingOCRSource)
+			var output strings.Builder
+			if err := extract.WriteTextOrRunOcr(doc, &output, "missing source"); err != nil {
+				t.Fatal(err)
+			}
+			if got := output.String(); got != "page text\npage text\n" {
+				t.Errorf("unexpected output %q", got)
+			}
+			if doc.pathChecks != tc.wantOpens {
+				t.Errorf("fallback tried to open the document %d times, want %d", doc.pathChecks, tc.wantOpens)
+			}
+		})
 	}
 }
