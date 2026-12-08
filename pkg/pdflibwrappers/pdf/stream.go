@@ -296,15 +296,19 @@ func applyFilter(name Name, data []byte, parm Dict, p *pools) ([]byte, error) {
 const maxFlateOutputBytes = 256 * 1024 * 1024
 
 func flateDecode(data []byte, parm Dict, p *pools) ([]byte, error) {
+	return flateDecodeLimited(data, parm, p, maxFlateOutputBytes)
+}
+
+func flateDecodeLimited(data []byte, parm Dict, p *pools, limit int64) ([]byte, error) {
 	r, err := zlib.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("zlib.NewReader: %w", err)
 	}
 	// guard a against ZIP bombs
 	// Read one byte past the cap so truncation is detectable: silently
-	// returning the first 256 MiB as if it were the whole stream produces
+	// returning truncated data as if it were the whole stream produces
 	// wrong text with no error at all.
-	lr := io.LimitReader(r, maxFlateOutputBytes+1)
+	lr := io.LimitReader(r, limit+1)
 	buf := p.zlibBuf.Get().(*bytes.Buffer)
 	buf.Reset()
 	_, copyErr := io.Copy(buf, lr)
@@ -316,9 +320,9 @@ func flateDecode(data []byte, parm Dict, p *pools) ([]byte, error) {
 		putBufferCapped(p.zlibBuf, buf)
 		return nil, fmt.Errorf("inflate: %w", copyErr)
 	}
-	if buf.Len() > maxFlateOutputBytes {
+	if int64(buf.Len()) > limit {
 		putBufferCapped(p.zlibBuf, buf)
-		return nil, fmt.Errorf("inflate: output exceeds %d bytes", maxFlateOutputBytes)
+		return nil, fmt.Errorf("inflate: output exceeds %d bytes", limit)
 	}
 
 	out := make([]byte, buf.Len())

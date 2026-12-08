@@ -26,6 +26,12 @@ type Document interface {
 	Close()
 }
 
+// OCRImageSource provides encoded images for a zero-based page from an open
+// document. An error matching errors.ErrUnsupported allows a separate PDF fallback.
+type OCRImageSource interface {
+	OCRImages(page int) ([]io.Reader, error)
+}
+
 type DocumentMetadata = map[string]string
 
 // ExtractedDocument contains pointers to metadata, textual content and URL of origin

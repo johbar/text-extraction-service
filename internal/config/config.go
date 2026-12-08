@@ -20,6 +20,8 @@ type TesConfig struct {
 	ExposeNats bool `env:"TES_EXPOSE_NATS" default:"false"`
 	// Add source info to log statement. Default: false
 	Debug bool `env:"TES_DEBUG" default:"false"`
+	// Enable OCR for PDF pages and standalone image files.
+	OCREnabled bool `env:"TES_OCR_ENABLED" default:"true"`
 	// If true the service will exit with an error if NATS or JetStream can't be connected
 	FailWithoutJetstream bool `env:"TES_FAIL_WITHOUT_JS" default:"true"`
 	// Maximum content length (size in bytes) of a file that is being converted in-process

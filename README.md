@@ -173,6 +173,8 @@ NOTE: If PDFium is available in a standard system path or at path specified by `
 
 ## OCR (experimental)
 
+Set `TES_OCR_ENABLED=false` to skip OCR on PDF pages and disable standalone image extraction.
+
 If you want to process image files or scanned PDFs TES got you covered.
 All you need to do is:
 
@@ -184,7 +186,10 @@ All you need to do is:
 4. Optionally set `TESS_PREFIX` if you have installed the language models in a custom path.
 
 If there is no text found on a PDF page and Tesseract is available TES will look for images on that page.
-It will then extract these images in-memory and pipe them to the Tesseract CLI.
+PDFium renders the candidate page in memory at up to 300 DPI, with a maximum of 4096 pixels per side.
+The pdfcpu backend extracts embedded images from its open document. The native backend extracts JPEG and uncompressed or Flate-compressed grayscale and 8-bit RGB images directly.
+For other backends or image formats the native backend cannot handle, TES falls back to pdfcpu image extraction.
+TES passes the resulting images to Tesseract.
 The output is then streamed back to TES or rather the client (after dehyphenation and compaction).
 
 This means: If there is a mixture of text and images on a page, no OCR at all is being performed.
@@ -322,6 +327,7 @@ Configuration happens through environment variables only.
 | `TES_MAX_IN_MEMORY`                   | Maximum size a file may have to be processed in-memory. Is a file larger, it will be downloaded to `$TMP`. Default: `2MiB`                                                                     |
 | `TES_MAX_FILE_SIZE`                   | Maximum size a file may have to be processed. Larger files will be discarded. Default `300MiB`                                                                                                 |
 | `TES_HTTP_CLIENT_DISABLE_COMPRESSION` | Disable `Accept-Encoding: gzip` header in outgoing HTTP Requests. Default: `false`                                                                                                             |
+| `TES_OCR_ENABLED`                      | Enable OCR on PDF pages and standalone images. Default: `true` |
 | `TES_TESSERACT_LANGS`                 | Set languages for Tesseract OCR as a list of 3-letter codes or script identifiers, separated by `+`. Default: `Latin` = all languages with latin script                                        |
 | `TES_LOG_LEVEL`                       | Sets the log level. Options (case-insensitive): `info` (default), `debug`, `warn`, `error`                                                                                                     |
 | `TES_DEBUG`                           | Adds source info to each log line. Default: `false`                                                                                                                                            |

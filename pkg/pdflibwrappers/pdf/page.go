@@ -227,38 +227,6 @@ func (pg *Page) XObject(name Name) (*Stream, error) {
 	return st, nil
 }
 
-// HasImages reports whether the page's Resources/XObject dictionary contains
-// an Image XObject. cache.Document implementations use this signal to decide
-// whether OCR should be attempted for a page with little or no extracted text.
-func (pg *Page) HasImages() bool {
-	xobjDirObj, err := pg.doc.DictGet(pg.Resources, Name("XObject"))
-	if err != nil {
-		return false
-	}
-	xobjDir := pg.doc.resolveToDict(xobjDirObj)
-	if xobjDir == nil {
-		return false
-	}
-	for _, v := range xobjDir {
-		obj := v
-		if ref, ok := obj.(Ref); ok {
-			resolved, err := pg.doc.Resolve(ref)
-			if err != nil {
-				continue
-			}
-			obj = resolved
-		}
-		st, ok := obj.(*Stream)
-		if !ok {
-			continue
-		}
-		if asName(dictGet(st.D, Name("Subtype"))) == "Image" {
-			return true
-		}
-	}
-	return false
-}
-
 // ─── Text extraction entry point ─────────────────────────────────────────────
 
 // HasStructTree reports whether the document has a /StructTreeRoot in its

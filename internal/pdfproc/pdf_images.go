@@ -4,6 +4,7 @@ package pdfproc
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"time"
 
@@ -53,14 +54,14 @@ func ParsePathForImageExtraction(path string) (*model.Context, error) {
 	return ctx, nil
 }
 
-func GetImages(ctx *model.Context, page int) ([]model.Image, error) {
+func GetImages(ctx *model.Context, page int) ([]io.Reader, error) {
 	// pdfcpu page numbers start at 1, ours at 0
 	images, err := pdfcpu.ExtractPageImages(context.Background(), ctx, page+1, false)
 	if err != nil {
 		return nil, err
 	}
 
-	var imgSlice ([]model.Image)
+	imgSlice := make([]io.Reader, 0, len(images))
 	for _, img := range images {
 		imgSlice = append(imgSlice, img)
 	}
