@@ -1062,14 +1062,12 @@ func (e *extractor) startTextBlock() {
 // and forces a flush of everything accumulated for every column so far,
 // mirroring how such elements are read in practice: finish the columns down
 // to that point, read the interruption, then start a fresh column section
-// below it. This is a heuristic, not a general page-layout engine: it does
-// not attempt table detection (see the earlier faux-bold section's
-// discussion — tables want the opposite grouping, row-major with multi-line
-// cells kept together, which is deliberately out of scope here), nor does
-// it handle a figure that interrupts only one column while its neighbor
-// continues at the same height — a real but rarer layout than the common
-// "title, then N columns, maybe another full-width break, then N columns
-// resume" pattern this targets.
+// below it. A large vertical gap followed by a narrow label beside a wide
+// text block also starts a new section. This keeps the cells of a separated
+// entry together while columns of comparable width retain their reading order.
+//
+// This heuristic handles straight columns and separate entries. Dense tables
+// and interruptions confined to one column can still be ambiguous.
 //
 // Detection runs once per page (inside writeAssembledSpans/
 // writeAssembledArena, only when preserveOrder is false — marked-content
@@ -1310,16 +1308,16 @@ func bandIndex(bounds []float64, x float64) int {
 // A row is "full width" — i.e. a page-wide interruption such as a header,
 // footer, or cross-column heading — in either of these cases:
 //
-//   1. It spans nearly the full page width (from within ~2×avgFontSize of
-//      pageMinX to within ~2×avgFontSize of pageMaxX). Internal gaps don't
-//      matter; the row is a single line that happens to have wide spacing
-//      (e.g. a header with a centered page number).
+//  1. It spans nearly the full page width (from within ~2×avgFontSize of
+//     pageMinX to within ~2×avgFontSize of pageMaxX). Internal gaps don't
+//     matter; the row is a single line that happens to have wide spacing
+//     (e.g. a header with a centered page number).
 //
-//   2. Its spans form a continuous line across column bands (no gap larger
-//      than avgFontSize between the last span of one band and the first
-//      span of the next). This catches cross-column headings that don't
-//      span the full page width but flow continuously from one column to
-//      the next.
+//  2. Its spans form a continuous line across column bands (no gap larger
+//     than avgFontSize between the last span of one band and the first
+//     span of the next). This catches cross-column headings that don't
+//     span the full page width but flow continuously from one column to
+//     the next.
 //
 // If neither applies and the row has spans in different bands separated by
 // a significant gap, they are separate column text lines drawn at the same
@@ -1354,6 +1352,28 @@ func rowIsFullWidth(row rowSpans, bounds []float64, pageMinX, pageMaxX, avgFontS
 		prevEndX = row.endXs[i]
 	}
 	return false, band
+}
+
+// startsColumnEntry looks for a vertically separated entry with a narrow
+// label on the left and a wider description starting alongside it. Requiring
+// both the vertical gap and the width difference preserves ordinary column
+// flow, including aligned paragraph breaks in columns of similar width.
+func startsColumnEntry(row rowSpans, bounds []float64, gapY, avgFontSize float64) bool {
+	if len(row.xs) < 2 || gapY < 3*avgFontSize {
+		return false
+	}
+	leftStart := row.xs[0]
+	leftEnd := row.endXs[0]
+	leftBand := bandIndex(bounds, leftStart)
+	for i, x := range row.xs[1:] {
+		if bandIndex(bounds, x) != leftBand && x-leftEnd > avgFontSize {
+			leftWidth := leftEnd - leftStart
+			rightWidth := row.endXs[len(row.endXs)-1] - x
+			return leftWidth >= avgFontSize && rightWidth >= 2*leftWidth
+		}
+		leftEnd = max(leftEnd, row.endXs[i+1])
+	}
+	return false
 }
 
 // splitRowRanges partitions n Y-then-X sorted items into contiguous row
@@ -1448,6 +1468,9 @@ func assembleColumnsSpans(buf *bytes.Buffer, sorted []TextSpan, rowRanges [][2]i
 			emit(rowSlice)
 			continue
 		}
+		if i > 0 && startsColumnEntry(row, bounds, sorted[rowRanges[i-1][0]].Y-rowSlice[0].Y, avgFontSize) {
+			flush()
+		}
 		// Split the row into per-column groups at large gaps between
 		// spans. A non-full-width row may still contain spans from
 		// multiple columns (e.g. a two-column page where column 1 has a
@@ -1529,6 +1552,9 @@ func assembleColumnsArena(buf *bytes.Buffer, arena []byte, sorted []spanMeta, ro
 			flush()
 			emit(rowSlice)
 			continue
+		}
+		if i > 0 && startsColumnEntry(row, bounds, sorted[rowRanges[i-1][0]].y-rowSlice[0].y, avgFontSize) {
+			flush()
 		}
 		// Split the row into per-column groups at large gaps between
 		// spans. A non-full-width row may still contain spans from

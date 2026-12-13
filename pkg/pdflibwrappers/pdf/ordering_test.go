@@ -1,6 +1,7 @@
 package pdf
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 )
@@ -33,6 +34,57 @@ func TestSpansToStringVisualOrder(t *testing.T) {
 	}
 	if !strings.Contains(lines[1], "Second") || !strings.Contains(lines[1], "line") {
 		t.Errorf("second line should contain 'Second line', got %q", lines[1])
+	}
+}
+
+func TestSeparatedColumnEntries(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		leftWidth float64
+		want      string
+	}{
+		{
+			name:      "narrow labels",
+			leftWidth: 75,
+			want:      "Header\nContinuation\nFirst label\nFirst detail\nOne more line\nSecond label\nSecond detail\nAnother line\nThird label\nThird detail\nThe last line",
+		},
+		{
+			name:      "parallel columns",
+			leftWidth: 155,
+			want:      "Header\nFirst label\nSecond label\nThird label\nContinuation\nFirst detail\nOne more line\nSecond detail\nAnother line\nThird detail\nThe last line",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spans := []TextSpan{{Text: "Header", X: 60, EndX: 540, Y: 760, FontSize: 10}}
+			add := func(label string, x, y, width float64) {
+				spans = append(spans, TextSpan{Text: label, X: x, EndX: x + width, Y: y, FontSize: 10})
+			}
+			add("Continuation", 320, 720, 155)
+			add("First label", 110, 675, tc.leftWidth)
+			add("First detail", 320, 675, 155)
+			add("One more line", 320, 663, 155)
+			add("Second label", 110, 620, tc.leftWidth)
+			add("Second detail", 320, 620, 155)
+			add("Another line", 320, 608, 155)
+			add("Third label", 110, 565, tc.leftWidth)
+			add("Third detail", 320, 565, 155)
+			add("The last line", 320, 553, 155)
+
+			if got := SpansToString(spans, false); got != tc.want {
+				t.Errorf("span assembly got %q, want %q", got, tc.want)
+			}
+			var arena []byte
+			meta := make([]spanMeta, 0, len(spans))
+			for _, sp := range spans {
+				meta = append(meta, spanMeta{start: len(arena), length: len(sp.Text), x: sp.X, y: sp.Y, endX: sp.EndX, fontSize: sp.FontSize})
+				arena = append(arena, sp.Text...)
+			}
+			var output bytes.Buffer
+			writeAssembledArena(&output, arena, meta, false)
+			if got := output.String(); got != tc.want {
+				t.Errorf("streaming assembly got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
