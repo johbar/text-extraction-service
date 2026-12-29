@@ -13,6 +13,7 @@ import (
 // It is safe for concurrent reads after Open/OpenBytes returns.
 // Call Close() when done to release the underlying memory.
 type Document struct {
+	glyphs           glyphCache
 	ptErr            error
 	f                *os.File
 	objCache         map[int]Object
@@ -150,6 +151,9 @@ func bootstrap(data []byte, f *os.File, ownsMmap bool) (*Document, error) {
 // unrelated Documents end up with aliases of the same underlying map,
 // silently corrupting both.
 func (d *Document) close() error {
+	d.glyphs.mu.Lock()
+	d.glyphs.results = nil
+	d.glyphs.mu.Unlock()
 	d.loadingMu.Lock()
 	d.loading = nil
 	d.loadingMu.Unlock()

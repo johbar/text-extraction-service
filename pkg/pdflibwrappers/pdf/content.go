@@ -40,8 +40,9 @@ type TextSpan struct {
 // ─── Extractor ────────────────────────────────────────────────────────────────
 
 type extractor struct {
-	mcidMap map[int]string // MCID → ActualText (from structure tree; may be nil)
-	page    *Page
+	previous, pending glyphPosition
+	mcidMap           map[int]string // MCID → ActualText (from structure tree; may be nil)
+	page              *Page
 	// csPendingDict holds the most recently parsed inline dict operand (see
 	// csDict in csvalue.go) — only ever set and read for BDC's optional
 	// properties dictionary.
@@ -201,6 +202,7 @@ func (e *extractor) process(cs []byte) error {
 	for {
 		t := lex.Next()
 		if done := e.handleCSToken(lex, t); done {
+			e.endGlyphContext()
 			return nil
 		}
 	}
@@ -460,11 +462,13 @@ func (e *extractor) dispatch(op string, args []csValue) { //nolint:cyclop
 	// ── Marked content ─────────────────────────────────────────────────────
 
 	case "BMC":
+		e.endGlyphContext()
 		e.sawMarkedContent = true
 		tag := csNameArg(e, args, 0)
 		e.mc.push(mcFrame{tag: tag, isArtifact: tag == "Artifact"})
 
 	case "BDC":
+		e.endGlyphContext()
 		e.sawMarkedContent = true
 		tag := csNameArg(e, args, 0)
 		var props Dict
@@ -475,6 +479,7 @@ func (e *extractor) dispatch(op string, args []csValue) { //nolint:cyclop
 		e.mc.push(f)
 
 	case "EMC":
+		e.endGlyphContext()
 		e.handleEMC()
 
 	case "MP", "DP":
@@ -483,6 +488,7 @@ func (e *extractor) dispatch(op string, args []csValue) { //nolint:cyclop
 	// ── XObject ────────────────────────────────────────────────────────────
 
 	case "Do":
+		e.endGlyphContext()
 		if len(args) >= 1 && args[0].kind == csName {
 			e.doXObject(e.csName(args[0]))
 		}
@@ -578,131 +584,84 @@ func (e *extractor) showString(data []byte) {
 
 	startX, startY := e.textOrigin()
 
-	if e.streaming {
-		e.showStringStreaming(data, f, suppressed, startX, startY)
-		return
+	// A trailing ambiguous glyph needs the next position in drawing order,
+	// even across TJ elements or a switch to another font subset.
+	if suppressed {
+		e.endGlyphContext()
+	} else if e.pending.font != nil {
+		code, _, _ := f.NextCode(data)
+		e.finishCandidate(e.position(f.decodeGlyph(code), 0))
 	}
-
-	// Pooled scratch buffer: reused across every showString call for the
-	// life of the extractor's document, so after the first handful of calls
-	// it has already grown to a capacity that fits typical spans, and most
-	// calls thereafter do zero internal reallocation.
-	bufPtr := e.page.doc.pools.textBuf.Get().(*[]byte)
-	buf := (*bufPtr)[:0]
-
-	i := 0
-	for i < len(data) {
-		code, _, n := f.NextCode(data[i:])
-		if n == 0 {
-			i++
-			continue
-		}
-		i += n
-
-		glyphW := f.GlyphWidth(code)
-		tx := (glyphW/1000.0*e.ts.fontSize + e.ts.tc) * e.ts.th
+	var bufPtr *[]byte
+	buf := e.arena
+	if !e.streaming {
+		bufPtr = e.page.doc.pools.textBuf.Get().(*[]byte)
+		buf = (*bufPtr)[:0]
+	}
+	start := len(buf)
+	for len(data) > 0 {
+		code, _, n := f.NextCode(data)
+		data = data[n:]
+		width := f.GlyphWidth(code) / 1000 * e.ts.fontSize
+		tx := (width + e.ts.tc) * e.ts.th
 		if f.IsWordSpace(code) {
 			tx += e.ts.tw * e.ts.th
 		}
-
 		if !suppressed {
-			s := f.ToUnicodeString(code)
-			if s != "" && !strings.HasPrefix(s, "\uFFFD") {
-				buf = append(buf, s...)
+			r := f.decodeGlyph(code)
+			// Within a string the next glyph shares the same transform. Track
+			// positions only for embedded fonts, pending candidates and run ends.
+			if f.outlines != nil || len(data) == 0 || e.pending.font != nil {
+				pos := e.position(r, width*e.ts.th)
+				if e.pending.font != nil {
+					buf = append(buf, e.resolveCandidate(pos)...)
+				}
+				if r.candidate != "" {
+					e.pending = pos
+				} else {
+					e.previous = pos
+				}
+			}
+			if !strings.HasPrefix(r.text, "\uFFFD") {
+				buf = append(buf, r.text...)
 			}
 		}
-
-		// Always advance Tm — even inside suppressed spans.
+		// Always advance Tm, including rejected and suppressed glyphs.
 		e.ts.tm[4] += tx * e.ts.tm[0]
 		e.ts.tm[5] += tx * e.ts.tm[1]
 	}
-
-	if suppressed || len(buf) == 0 {
-		*bufPtr = buf[:0]
-		putBytesCapped(e.page.doc.pools.textBuf, bufPtr)
+	// Reserve one byte in this span until the right neighbor is available.
+	// All context candidates and replacements are ASCII.
+	if e.pending.font != nil {
+		buf = append(buf, e.pending.text...)
+	}
+	length := len(buf) - start
+	endX, endY := e.textOrigin()
+	if e.streaming {
+		e.arena = buf
+		if length > 0 {
+			e.meta = append(e.meta, spanMeta{
+				start: start, length: length,
+				x: startX, y: startY, endX: endX, endY: endY,
+				fontSize: e.deviceFontSize(), mcid: e.currentMCIDOrDefault(),
+			})
+		}
 		return
 	}
-
-	// One copy-out per emitted span is unavoidable in non-streaming mode:
-	// TextSpan.Text is a string (immutable, must be safe to retain
-	// independently after the pooled buffer is reused), so the bytes must be
-	// duplicated here. Callers who don't need per-span strings should use
-	// ExtractString/WriteText (streaming mode) instead of ExtractText.
 	text := string(buf)
 	*bufPtr = buf[:0]
 	putBytesCapped(e.page.doc.pools.textBuf, bufPtr)
-
-	// Tag the span if it came from an allowed artifact sequence.
+	if length == 0 {
+		return
+	}
 	var artifactType Name
 	if at, isArtifact := e.mc.activeArtifactType(); isArtifact {
 		artifactType = at
 	}
-
-	endX, endY := e.textOrigin()
 	e.spans = append(e.spans, TextSpan{
-		Text:         text,
-		X:            startX,
-		Y:            startY,
-		EndX:         endX,
-		EndY:         endY,
-		FontSize:     e.deviceFontSize(),
-		FontName:     f.Name,
-		ArtifactType: artifactType,
-		mcid:         e.currentMCIDOrDefault(),
-	})
-}
-
-// showStringStreaming is showString's streaming-mode counterpart: it decodes
-// exactly the same glyph sequence and advances Tm identically, but writes
-// UTF-8 bytes directly into the extractor's shared arena instead of building
-// an independent per-span string. This is the change that actually removes
-// the ~1-allocation-per-span cost for densely-kerned documents: the arena is
-// a single growable buffer for the whole page (amortized O(1) append, like
-// any Go slice), so a page with thousands of short TJ-array runs costs a
-// small, bounded number of arena regrowths rather than thousands of
-// individual string allocations.
-func (e *extractor) showStringStreaming(data []byte, f *Font, suppressed bool, startX, startY float64) {
-	start := len(e.arena)
-
-	i := 0
-	for i < len(data) {
-		code, _, n := f.NextCode(data[i:])
-		if n == 0 {
-			i++
-			continue
-		}
-		i += n
-
-		glyphW := f.GlyphWidth(code)
-		tx := (glyphW/1000.0*e.ts.fontSize + e.ts.tc) * e.ts.th
-		if f.IsWordSpace(code) {
-			tx += e.ts.tw * e.ts.th
-		}
-
-		if !suppressed {
-			s := f.ToUnicodeString(code)
-			if s != "" && !strings.HasPrefix(s, "\uFFFD") {
-				e.arena = append(e.arena, s...)
-			}
-		}
-
-		e.ts.tm[4] += tx * e.ts.tm[0]
-		e.ts.tm[5] += tx * e.ts.tm[1]
-	}
-
-	length := len(e.arena) - start
-	if suppressed || length == 0 {
-		e.arena = e.arena[:start] // nothing appended (or discarded); rewind
-		return
-	}
-
-	endX, endY := e.textOrigin()
-	e.meta = append(e.meta, spanMeta{
-		start: start, length: length,
-		x: startX, y: startY,
-		endX: endX, endY: endY,
-		fontSize: e.deviceFontSize(),
-		mcid:     e.currentMCIDOrDefault(),
+		Text: text, X: startX, Y: startY, EndX: endX, EndY: endY,
+		FontSize: e.deviceFontSize(), FontName: f.Name,
+		ArtifactType: artifactType, mcid: e.currentMCIDOrDefault(),
 	})
 }
 
@@ -993,6 +952,7 @@ func isDuplicateBlock(kept *[]textBlockRecord, text string, x, y, fontSize float
 // duplicate is never accidentally left in place just because the stream
 // didn't end with a clean ET.
 func (e *extractor) finishTextBlock() {
+	e.endGlyphContext()
 	if e.streaming {
 		newMeta := e.meta[e.blockStartMeta:]
 		if len(newMeta) == 0 {

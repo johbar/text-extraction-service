@@ -5,9 +5,11 @@ import (
 	"unicode/utf16"
 )
 
-// cmap holds the code→Unicode mappings extracted from a ToUnicode CMap stream.
-// It supports both single-character mappings (bfchar) and range mappings (bfrange).
+// cmap keeps ToUnicode mappings separate from the code-to-CID mappings
+// in a composite font’s Encoding stream.
 type cmap struct {
+	vertical bool
+	cids     []cidRange
 	// Single-code mappings: code → rune (covers 99 % of real-world CMaps).
 	singles map[uint32]rune
 	// String mappings: code → arbitrary Unicode string (ligatures, etc.).
@@ -109,20 +111,24 @@ func parseCMap(data []byte) *cmap {
 	}
 
 	lex := NewLexer(data, 0)
-	// var stack []Token
 
 	for {
 		t := lex.Next()
 		if t.Kind == TokEOF {
 			break
 		}
+		if t.Kind == TokName && string(t.Bytes) == "WMode" {
+			cm.vertical = lex.Next().Integer != 0
+			continue
+		}
 		if t.Kind != TokKeyword {
-			// stack = append(stack, t)
 			continue
 		}
 
 		kw := string(t.Bytes)
 		switch kw {
+		case "begincidchar", "begincidrange":
+			cm.parseCIDs(lex, kw == "begincidrange")
 		case "beginbfchar":
 			cm.parseBFChar(lex)
 		case "beginbfrange":
@@ -132,7 +138,6 @@ func parseCMap(data []byte) *cmap {
 		case "beginnotdefrange", "beginnotdefchar":
 			skipToEnd(lex, "end"+kw[5:]) // skip to matching endXxx
 		}
-		// stack = stack[:0]
 	}
 
 	return cm
@@ -335,4 +340,39 @@ func decodeUTF16BE(b []byte) string {
 // isCMapStream returns true if data looks like a CMap stream.
 func isCMapStream(data []byte) bool {
 	return bytes.Contains(data, []byte("begincmap"))
+}
+
+type cidRange struct{ lo, hi, first uint32 }
+
+func (cm *cmap) parseCIDs(lex *Lexer, ranges bool) {
+	for {
+		lo := lex.Next()
+		if lo.Kind != TokString || len(lo.Bytes) == 0 || len(lo.Bytes) > 4 {
+			return
+		}
+		hi := lo
+		if ranges {
+			hi = lex.Next()
+			if hi.Kind != TokString || len(hi.Bytes) != len(lo.Bytes) {
+				return
+			}
+		}
+		dst := lex.Next()
+		if dst.Kind != TokInteger {
+			return
+		}
+		a, b := hexStringToCode(lo.Bytes), hexStringToCode(hi.Bytes)
+		if a <= b && dst.Integer >= 0 && dst.Integer <= maxCID-int64(b-a) {
+			cm.cids = append(cm.cids, cidRange{a, b, uint32(dst.Integer)})
+		}
+	}
+}
+
+func (cm *cmap) cid(code uint32) uint32 {
+	for _, r := range cm.cids {
+		if code >= r.lo && code <= r.hi {
+			return r.first + (code - r.lo)
+		}
+	}
+	return 0
 }

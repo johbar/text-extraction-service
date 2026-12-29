@@ -1,6 +1,10 @@
 package pdf
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
 
 // Font abstracts over PDF's many font types (Type1, TrueType, Type0/CID, etc.)
 // from the perspective of text extraction:
@@ -10,6 +14,7 @@ import "strings"
 //   - GlyphWidth: return the advance width for a character code
 //   - IsWordSpace: return true for the font's "space" character code
 type Font struct {
+	outlines *outlineFont
 	widthMap map[uint32]float64 // for CID fonts
 
 	// ToUnicode CMap (overrides encoding).
@@ -75,27 +80,48 @@ func (f *Font) NextCode(data []byte) (code uint32, raw []byte, n int) {
 // ToUnicodeString returns the full Unicode string for a character code.
 // Returns U+FFFD if no mapping is available.
 func (f *Font) ToUnicodeString(code uint32) string {
+	r := f.decodeGlyph(code)
+	if r.text == "" {
+		return "\uFFFD"
+	}
+	return r.text
+}
+
+func (f *Font) decodeGlyph(code uint32) recognition {
 	// ToUnicode CMap takes highest priority.
 	if f.toUnicodeCMap != nil {
 		if s, ok := f.toUnicodeCMap.lookupString(code); ok {
-			return s
+			return recognition{text: s}
 		}
 	}
 	// Simple font encoding table.
 	if !f.isComposite && code < 256 {
 		r := f.encoding[code]
 		if r != 0 {
-			return string(r)
+			return recognition{text: string(r)}
 		}
 	}
-	// Identity mapping for CID fonts without ToUnicode.
+	if f.outlines != nil {
+		r := f.outlines.recognize(f, code)
+		if r.text != "" || r.candidate != "" {
+			return r
+		}
+		// A CID in an embedded subset is not a Unicode scalar.
+		if f.isComposite {
+			return recognition{}
+		}
+	}
+	if !f.isComposite && code == 31 {
+		return recognition{text: " "}
+	}
+	// Preserve the legacy fallback for other composite fonts.
 	if f.isComposite {
 		r := rune(code)
 		if r >= 0x20 && r < 0xFFFD {
-			return string(r)
+			return recognition{text: string(r)}
 		}
 	}
-	return "\uFFFD"
+	return recognition{}
 }
 
 // ToUnicode returns the first Unicode rune for a character code. It is kept
@@ -110,6 +136,9 @@ func (f *Font) ToUnicode(code uint32) rune {
 
 // GlyphWidth returns the advance width for code in thousandths of a text unit.
 func (f *Font) GlyphWidth(code uint32) float64 {
+	if f.encodingCMap != nil && len(f.encodingCMap.cids) > 0 {
+		code = f.encodingCMap.cid(code)
+	}
 	if f.widthMap != nil {
 		if w, ok := f.widthMap[code]; ok {
 			return w
@@ -169,6 +198,15 @@ func loadSimpleFont(d *Document, f *Font, dict Dict) (*Font, error) {
 	// Default width from /FontDescriptor/MissingWidth.
 	if fdObj, err := d.DictGet(dict, Name("FontDescriptor")); err == nil {
 		if fd := d.resolveToDict(fdObj); fd != nil {
+			if f.Subtype == "TrueType" {
+				f.outlines = newOutlineFont(d, dict, fd, nil)
+				// Symbolic fonts without an explicit encoding use the font's own cmap.
+				if f.outlines != nil && asInt(fd["Flags"])&4 != 0 {
+					if _, absent := encObj.(Null); absent {
+						clear(f.encoding[:])
+					}
+				}
+			}
 			f.defaultW = asFloat(dictGet(fd, Name("MissingWidth")))
 			if f.defaultW == 0 {
 				f.defaultW = 1000
@@ -295,12 +333,15 @@ func loadType0Font(d *Document, f *Font, dict Dict) (*Font, error) {
 		}
 	}
 
+	var horizontal bool
 	// /Encoding may be a CMap stream (as opposed to a predefined CMap name).
 	// It defines code widths even when ToUnicode is absent or incomplete.
 	if encObj, err := d.DictGet(dict, Name("Encoding")); err == nil {
+		horizontal = asName(encObj) == "Identity-H"
 		if st, ok := encObj.(*Stream); ok {
 			if cm, err := loadCMap(st, d.pools); err == nil {
 				f.encodingCMap = cm
+				horizontal = !cm.vertical && asInt(st.D["WMode"]) == 0 && len(cm.cids) > 0
 			}
 		}
 	}
@@ -308,15 +349,12 @@ func loadType0Font(d *Document, f *Font, dict Dict) (*Font, error) {
 	// Descendant fonts carry the width information.
 	descArr, _ := d.DictGet(dict, Name("DescendantFonts"))
 	if arr, ok := descArr.(Array); ok && len(arr) > 0 {
-		if ref, ok := arr[0].(Ref); ok {
-			descObj, _ := d.Resolve(ref)
-			if descDict := d.resolveToDict(descObj); descDict != nil {
-				loadCIDWidths(d, f, descDict)
+		if desc := d.resolveToDict(arr[0]); desc != nil {
+			loadCIDWidths(d, f, desc)
+			if horizontal && asName(desc["Subtype"]) == "CIDFontType2" {
+				fd := d.resolveToDict(desc["FontDescriptor"])
+				f.outlines = newOutlineFont(d, dict, fd, desc)
 			}
-			// invalid PDFs put the CIDFont dict directly into the array
-			// instead of an indirect reference
-		} else if descDict, ok := arr[0].(Dict); ok {
-			loadCIDWidths(d, f, descDict)
 		}
 	}
 	return f, nil
@@ -445,31 +483,24 @@ lookup:
 	if len(name) == 1 && name[0] >= 0x20 && name[0] < 0x7F {
 		return rune(name[0])
 	}
-	// Some PDF generators use custom glyph names like "C252" (letter prefix
-	// followed by a decimal Unicode code point) for glyphs without standard
-	// Adobe Glyph List names. Try parsing as [A-Za-z]+\d+.
-	// e.g. see https://dserver.bundestag.de/btd/16/077/1607707.pdf
-	if len(name) >= 2 {
-		alphaEnd := 0
-		for alphaEnd < len(name) && ((name[alphaEnd] >= 'A' && name[alphaEnd] <= 'Z') || (name[alphaEnd] >= 'a' && name[alphaEnd] <= 'z')) {
-			alphaEnd++
+	// Only uppercase C denotes decimal Unicode. Other prefixes can encode GIDs.
+	if len(name) < 2 || name[0] != 'C' {
+		return 0
+	}
+	var v rune
+	for _, c := range name[1:] {
+		if c < '0' || c > '9' {
+			return 0
 		}
-		if alphaEnd > 0 && alphaEnd < len(name) {
-			var v rune
-			allDigits := true
-			for _, c := range name[alphaEnd:] {
-				if c < '0' || c > '9' {
-					allDigits = false
-					break
-				}
-				v = v*10 + rune(c-'0')
-			}
-			if allDigits && v >= 0x20 && v <= 0x10FFFF {
-				return v
-			}
+		v = v*10 + c - '0'
+		if v > utf8.MaxRune {
+			return 0
 		}
 	}
-	return 0
+	if !utf8.ValidRune(v) || unicode.IsControl(v) {
+		return 0
+	}
+	return v
 }
 
 // agl is a small subset of the Adobe Glyph List covering the most common names.
