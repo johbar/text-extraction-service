@@ -12,8 +12,8 @@ package pdf
 //     - The /StructTreeRoot in the catalog carries a tree of logical structure
 //       elements (SE). Each SE may have an /ActualText attribute and zero or
 //       more Marked Content References (MCR) identified by integer MCIDs.
-//     - We walk the tree once per page and build an MCID→ActualText map;
-//       when a BDC carries /MCID, we look it up there.
+//     - We index the tree once per document. For discretionary hyphens
+//       we also verify the direct parent link before joining lines.
 //
 // The two mechanisms are complementary: some generators put ActualText inline
 // in the BDC dict, others put it only in the structure tree.
@@ -196,24 +196,21 @@ func buildMCFrame(tag Name, props Dict, mcidMap map[int]string) mcFrame {
 
 	// 1. Inline /ActualText in the BDC properties dict.
 	if at, ok := props[Name("ActualText")]; ok {
-		f.hasActualText = true
 		f.actualText = pdfStringToUnicode(at)
-		if f.actualText == "" || f.actualText == "\u00ad" {
-			// An empty or soft-hyphen ActualText suppresses nothing — fall
-			// through to normal glyph extraction so the content isn't lost.
-			f.hasActualText = false
+		// Preserve discretionary glyphs and geometry until layout confirms a wrap.
+		if f.actualText != "" {
+			f.hasActualText = f.actualText != softHyphen
+			return f
 		}
 	}
 
 	// 2. Structure tree ActualText looked up by /MCID.
-	if !f.hasActualText && f.hasMCID && mcidMap != nil {
-		if text, found := mcidMap[f.mcid]; found {
-			f.hasActualText = true
+	if f.hasMCID && mcidMap != nil {
+		// The map includes inherited and orphaned values. Keep the
+		// visible glyph until we can verify its own parent and layout.
+		if text := mcidMap[f.mcid]; text != "" && text != softHyphen {
 			f.actualText = text
-			if f.actualText == "" || f.actualText == "\u00ad" {
-				// Same as above: empty or soft-hyphen ActualText means no suppression.
-				f.hasActualText = false
-			}
+			f.hasActualText = true
 		}
 	}
 

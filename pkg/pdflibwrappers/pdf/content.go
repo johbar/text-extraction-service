@@ -34,7 +34,8 @@ type TextSpan struct {
 	// internally by this package's structure-tree-order assembly (see the
 	// "Structure tree ordering" section below) and never part of
 	// TextSpan's public contract.
-	mcid int
+	mcid          int
+	discretionary bool // isolated hyphen eligible for joining at a verified wrap
 }
 
 // ─── Extractor ────────────────────────────────────────────────────────────────
@@ -48,7 +49,8 @@ type extractor struct {
 	// properties dictionary.
 	csPendingDict Dict
 	// Marked content stack (BMC/BDC … EMC).
-	mc mcStack
+	mc      mcStack
+	hyphens pageHyphens
 	// opts controls per-call extraction behaviour (e.g. which artifact
 	// types to include). Populated from the ExtractionOptions passed to
 	// ExtractText/ExtractString.
@@ -163,6 +165,7 @@ type spanMeta struct {
 	endX, endY    float64
 	fontSize      float64
 	mcid          int // see TextSpan.mcid
+	discretionary bool
 }
 
 // processStreaming is process's streaming-mode entry point: it flips the
@@ -203,6 +206,9 @@ func (e *extractor) process(cs []byte) error {
 		t := lex.Next()
 		if done := e.handleCSToken(lex, t); done {
 			e.endGlyphContext()
+			if e.xobjDepth == 0 {
+				e.markStructureHyphens()
+			}
 			return nil
 		}
 	}
@@ -463,6 +469,7 @@ func (e *extractor) dispatch(op string, args []csValue) { //nolint:cyclop
 
 	case "BMC":
 		e.endGlyphContext()
+		e.hyphens.active = false
 		e.sawMarkedContent = true
 		tag := csNameArg(e, args, 0)
 		e.mc.push(mcFrame{tag: tag, isArtifact: tag == "Artifact"})
@@ -476,6 +483,7 @@ func (e *extractor) dispatch(op string, args []csValue) { //nolint:cyclop
 			props = e.resolveBDCPropsCS(args[1])
 		}
 		f := buildMCFrame(tag, props, e.mcidMap)
+		e.beginHyphenCandidate(f, props)
 		e.mc.push(f)
 
 	case "EMC":
@@ -489,6 +497,7 @@ func (e *extractor) dispatch(op string, args []csValue) { //nolint:cyclop
 
 	case "Do":
 		e.endGlyphContext()
+		e.hyphens.active = false
 		if len(args) >= 1 && args[0].kind == csName {
 			e.doXObject(e.csName(args[0]))
 		}
@@ -516,6 +525,9 @@ func (e *extractor) resolveBDCPropsCS(v csValue) Dict {
 // ActualText frames emit a single span with the override text.
 func (e *extractor) handleEMC() {
 	f, ok := e.mc.pop()
+	if e.hyphens.active {
+		e.endHyphenCandidate(f)
+	}
 	if !ok || f.isArtifact || !f.hasActualText {
 		return
 	}
@@ -523,7 +535,7 @@ func (e *extractor) handleEMC() {
 		return // no text-showing op ran inside this frame
 	}
 	text := f.actualText
-	if text == "" || text == "\u00AD" { // skip empty / soft-hyphen
+	if text == "" {
 		return
 	}
 	endX, endY := e.textOrigin()
@@ -599,7 +611,9 @@ func (e *extractor) showString(data []byte) {
 		buf = (*bufPtr)[:0]
 	}
 	start := len(buf)
+	glyphs := 0
 	for len(data) > 0 {
+		glyphs++
 		code, _, n := f.NextCode(data)
 		data = data[n:]
 		width := f.GlyphWidth(code) / 1000 * e.ts.fontSize
@@ -636,6 +650,9 @@ func (e *extractor) showString(data []byte) {
 		buf = append(buf, e.pending.text...)
 	}
 	length := len(buf) - start
+	if e.hyphens.active && (glyphs != 1 || length != 1 || buf[start] != '-') {
+		e.hyphens.active = false
+	}
 	endX, endY := e.textOrigin()
 	if e.streaming {
 		e.arena = buf
@@ -1617,6 +1634,9 @@ func orderSpansByStructTree(spans []TextSpan, mcidOrder map[int]int) []TextSpan 
 	ordered := make([]TextSpan, len(spans))
 	for i, ix := range idx {
 		ordered[i] = spans[ix]
+		if ordered[i].discretionary && !adjacentInSource(idx, i) {
+			ordered[i].discretionary = false
+		}
 	}
 	return ordered
 }
@@ -1640,6 +1660,9 @@ func orderMetaByStructTree(meta []spanMeta, mcidOrder map[int]int) []spanMeta {
 	reordered := make([]spanMeta, len(meta))
 	for i, ix := range idx {
 		reordered[i] = meta[ix]
+		if reordered[i].discretionary && !adjacentInSource(idx, i) {
+			reordered[i].discretionary = false
+		}
 	}
 	copy(meta, reordered)
 	return meta
@@ -1773,13 +1796,16 @@ func assembleSpansTo(buf *bytes.Buffer, spans []TextSpan, lineThresh float64) {
 	prevNonSpace := false
 	lastSpace := false
 
-	for _, sp := range spans {
+	joinNext := false
+	for i, sp := range spans {
 		newLine := math.Abs(sp.Y-prevY) > lineThresh
 		if coveredByPreviousSpan(sp.X, sp.EndX, sp.FontSize, sp.Text, newLine, prevNonSpace, prevStartX, prevEndX) {
 			continue
 		}
 		if newLine {
-			buf.WriteByte('\n')
+			if !joinNext {
+				buf.WriteByte('\n')
+			}
 			lastSpace = false
 			prevY = sp.Y
 		} else if prevEndX != math.Inf(-1) {
@@ -1789,7 +1815,16 @@ func assembleSpansTo(buf *bytes.Buffer, spans []TextSpan, lineThresh float64) {
 				lastSpace = true
 			}
 		}
-		writeSpanText(buf, sp.Text, &lastSpace)
+		joinNext = false
+		if sp.discretionary && !newLine && i > 0 && i+1 < len(spans) {
+			next := spans[i+1]
+			first, _ := utf8.DecodeRuneInString(next.Text)
+			joinNext = math.Abs(next.Y-prevY) > lineThresh &&
+				softHyphenWrap(buf.Bytes(), sp.EndX, sp.Y, sp.FontSize, next.X, next.Y, next.FontSize, first)
+		}
+		if !joinNext {
+			writeSpanText(buf, sp.Text, &lastSpace)
+		}
 		prevStartX = sp.X
 		prevNonSpace = !isASCIIWhitespaceOnly(sp.Text)
 		if sp.EndX != 0 || sp.EndY != 0 {
@@ -1953,14 +1988,17 @@ func writeArenaSpans(buf *bytes.Buffer, arena []byte, meta []spanMeta, lineThres
 	prevNonSpace := false
 	lastSpace := false
 
-	for _, m := range meta {
+	joinNext := false
+	for i, m := range meta {
 		newLine := math.Abs(m.y-prevY) > lineThresh
 		text := arena[m.start : m.start+m.length]
 		if coveredByPreviousSpanBytes(m.x, m.endX, m.fontSize, text, newLine, prevNonSpace, prevStartX, prevEndX) {
 			continue
 		}
 		if newLine {
-			buf.WriteByte('\n')
+			if !joinNext {
+				buf.WriteByte('\n')
+			}
 			lastSpace = false
 			prevY = m.y
 		} else if prevEndX != math.Inf(-1) {
@@ -1970,7 +2008,16 @@ func writeArenaSpans(buf *bytes.Buffer, arena []byte, meta []spanMeta, lineThres
 				lastSpace = true
 			}
 		}
-		writeSpanTextBytes(buf, text, &lastSpace)
+		joinNext = false
+		if m.discretionary && !newLine && i > 0 && i+1 < len(meta) {
+			next := meta[i+1]
+			first, _ := utf8.DecodeRune(arena[next.start : next.start+next.length])
+			joinNext = math.Abs(next.y-prevY) > lineThresh &&
+				softHyphenWrap(buf.Bytes(), m.endX, m.y, m.fontSize, next.x, next.y, next.fontSize, first)
+		}
+		if !joinNext {
+			writeSpanTextBytes(buf, text, &lastSpace)
+		}
 		prevStartX = m.x
 		prevNonSpace = !isASCIIWhitespaceOnlyBytes(text)
 		if m.endX != 0 || m.endY != 0 {
