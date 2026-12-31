@@ -35,10 +35,25 @@ type codeSpaceRange struct {
 	bytes  int
 }
 
+// Reuse the UTF-8 encoding of common glyphs across pages and documents.
+var latin1Strings = func() (table [256]string) {
+	for i := range table {
+		table[i] = string(rune(i))
+	}
+	return table
+}()
+
+func runeString(r rune) string {
+	if uint32(r) < uint32(len(latin1Strings)) {
+		return latin1Strings[r]
+	}
+	return string(r)
+}
+
 // lookupString returns the full Unicode string mapped to code.
 func (c *cmap) lookupString(code uint32) (string, bool) {
 	if r, ok := c.singles[code]; ok {
-		return string(r), true
+		return runeString(r), true
 	}
 	if s, ok := c.strings[code]; ok {
 		return s, true
@@ -52,7 +67,7 @@ func (c *cmap) lookupString(code uint32) (string, bool) {
 				}
 				return "", false
 			}
-			return string(rng.firstRune + rune(offset)), true
+			return runeString(rng.firstRune + rune(offset)), true
 		}
 	}
 	return "", false
@@ -92,13 +107,20 @@ func (c *cmap) codeLength(data []byte) int {
 
 // ─── CMap stream parser ───────────────────────────────────────────────────────
 
-// loadCMap decodes a ToUnicode CMap stream and returns a parsed cmap.
-func loadCMap(st *Stream, p *pools) (*cmap, error) {
+// A decoded CMap can be much larger than its compressed stream. Use its
+// decoded length as a cheap estimate of how large the parsed tables may be.
+const maxCachedCMapBytes = 1 << 20
+
+func (f *Font) loadCMap(st *Stream, p *pools) *cmap {
 	data, err := decodeStream(st, p)
 	if err != nil {
-		return nil, err
+		f.skipCache = true
+		return nil
 	}
-	return parseCMap(data), nil
+	if len(data) > maxCachedCMapBytes {
+		f.skipCache = true
+	}
+	return parseCMap(data)
 }
 
 // parseCMap parses a PDF ToUnicode CMap.

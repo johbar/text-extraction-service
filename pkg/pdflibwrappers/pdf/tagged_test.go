@@ -395,14 +395,7 @@ func TestWalkStructNodeSingleMCR(t *testing.T) {
 			Name("MCID"): Integer(3),
 		},
 	}
-	idx := &structIndex{
-		mcidMaps:    make(map[Ref]map[int]string),
-		covered:     make(map[Ref]bool),
-		order:       make(map[Ref]map[int]int),
-		nextOrder:   make(map[Ref]int),
-		orphanOrder: make(map[int]int),
-		orphanMCIDs: make(map[int]string)}
-	walkStructTreeOnce(nil, se, Ref{}, "", idx, 0)
+	idx := newStructWalker(nil).indexRoot(Dict{"K": se})
 	if got := idx.mcidMaps[pageRef][3]; got != "fi" {
 		t.Errorf("MCID 3: got %q, want %q", got, "fi")
 	}
@@ -435,8 +428,7 @@ func TestWalkStructNodeInheritedActualText(t *testing.T) {
 			},
 		},
 	}
-	idx := &structIndex{mcidMaps: make(map[Ref]map[int]string), covered: make(map[Ref]bool), order: make(map[Ref]map[int]int), nextOrder: make(map[Ref]int), orphanOrder: make(map[int]int), orphanMCIDs: make(map[int]string)}
-	walkStructTreeOnce(nil, outer, Ref{}, "", idx, 0)
+	idx := newStructWalker(nil).indexRoot(Dict{"K": outer})
 
 	if got := idx.mcidMaps[pageRef][10]; got != "ffl" {
 		t.Errorf("MCID 10 (inner override): got %q, want %q", got, "ffl")
@@ -459,8 +451,7 @@ func TestWalkStructNodeWrongPage(t *testing.T) {
 			Name("MCID"): Integer(1),
 		},
 	}
-	idx := &structIndex{mcidMaps: make(map[Ref]map[int]string), covered: make(map[Ref]bool), order: make(map[Ref]map[int]int), nextOrder: make(map[Ref]int), orphanOrder: make(map[int]int), orphanMCIDs: make(map[int]string)}
-	walkStructTreeOnce(nil, se, Ref{}, "", idx, 0)
+	idx := newStructWalker(nil).indexRoot(Dict{"K": se})
 	if _, exists := idx.mcidMaps[pageRef][1]; exists {
 		t.Error("MCR on wrong page should not be included")
 	}
@@ -491,8 +482,7 @@ func TestWalkStructNodeArray(t *testing.T) {
 			},
 		},
 	}
-	idx := &structIndex{mcidMaps: make(map[Ref]map[int]string), covered: make(map[Ref]bool), order: make(map[Ref]map[int]int), nextOrder: make(map[Ref]int), orphanOrder: make(map[int]int), orphanMCIDs: make(map[int]string)}
-	walkStructTreeOnce(nil, kids, Ref{}, "", idx, 0)
+	idx := newStructWalker(nil).indexRoot(Dict{"K": kids})
 	result := idx.mcidMaps[pageRef]
 	if result[0] != "A" || result[1] != "B" {
 		t.Errorf("result = %v, want {0:A 1:B}", result)
@@ -512,8 +502,7 @@ func TestWalkStructNodeNoActualText(t *testing.T) {
 			Name("MCID"): Integer(42),
 		},
 	}
-	idx := &structIndex{mcidMaps: make(map[Ref]map[int]string), covered: make(map[Ref]bool), order: make(map[Ref]map[int]int), nextOrder: make(map[Ref]int), orphanOrder: make(map[int]int), orphanMCIDs: make(map[int]string)}
-	walkStructTreeOnce(nil, se, Ref{}, "", idx, 0)
+	idx := newStructWalker(nil).indexRoot(Dict{"K": se})
 	if _, exists := idx.mcidMaps[pageRef][42]; exists {
 		t.Error("MCR without ActualText ancestor should not be in result")
 	}

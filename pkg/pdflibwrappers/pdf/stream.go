@@ -41,6 +41,8 @@ type pool interface {
 }
 
 type pools struct {
+	// zlibReader pools decoders together with their reusable input readers.
+	zlibReader pool
 	// zlibBuf pools *bytes.Buffer used as the zlib output target.
 	zlibBuf pool
 	// rowBuf pools []byte rows for PNG predictor un-filtering.
@@ -113,6 +115,7 @@ var sharedPools = newPoolSet()
 
 func newPoolSet() *pools {
 	return &pools{
+		zlibReader:     &sync.Pool{New: func() any { return new(zlibDecoder) }},
 		zlibBuf:        &sync.Pool{New: func() any { return new(bytes.Buffer) }},
 		rowBuf:         &sync.Pool{New: func() any { b := make([]byte, 0, 4096); return &b }},
 		textBuf:        &sync.Pool{New: func() any { b := make([]byte, 0, 64); return &b }},
@@ -299,20 +302,41 @@ func flateDecode(data []byte, parm Dict, p *pools) ([]byte, error) {
 	return flateDecodeLimited(data, parm, p, maxFlateOutputBytes)
 }
 
+type zlibDecoder struct {
+	src    bytes.Reader
+	reader io.ReadCloser
+}
+
+func (d *zlibDecoder) reset(data []byte) error {
+	d.src.Reset(data)
+	if d.reader != nil {
+		return d.reader.(zlib.Resetter).Reset(&d.src, nil)
+	}
+	var err error
+	d.reader, err = zlib.NewReader(&d.src)
+	return err
+}
+
 func flateDecodeLimited(data []byte, parm Dict, p *pools, limit int64) ([]byte, error) {
-	r, err := zlib.NewReader(bytes.NewReader(data))
+	dec := p.zlibReader.Get().(*zlibDecoder)
+	err := dec.reset(data)
 	if err != nil {
 		return nil, fmt.Errorf("zlib.NewReader: %w", err)
 	}
-	// guard a against ZIP bombs
 	// Read one byte past the cap so truncation is detectable: silently
 	// returning truncated data as if it were the whole stream produces
 	// wrong text with no error at all.
-	lr := io.LimitReader(r, limit+1)
+	lr := io.LimitReader(dec.reader, limit+1)
 	buf := p.zlibBuf.Get().(*bytes.Buffer)
 	buf.Reset()
 	_, copyErr := io.Copy(buf, lr)
-	r.Close()
+	closeErr := dec.reader.Close()
+	// The input may be a slice of the entire PDF. Only reuse readers that
+	// reached a clean end of stream, with no reference to that input.
+	dec.src.Reset(nil)
+	if copyErr == nil && closeErr == nil && int64(buf.Len()) <= limit {
+		p.zlibReader.Put(dec)
+	}
 
 	// io.ErrUnexpectedEOF is common in real-world PDFs with truncated streams;
 	// treat it as a soft error — return whatever we decoded.

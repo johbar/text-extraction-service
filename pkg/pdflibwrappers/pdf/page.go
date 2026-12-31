@@ -189,6 +189,14 @@ func (pg *Page) Font(name Name) (*Font, error) {
 		return nil, fmt.Errorf("pdf: page %d has no /Font resource dict", pg.index)
 	}
 
+	ref, indirect := fontDir[name].(Ref)
+	if indirect {
+		if font := pg.doc.cachedFont(ref); font != nil {
+			pg.fonts[name] = font
+			return font, nil
+		}
+	}
+
 	fontObj, err := pg.doc.DictGet(fontDir, name)
 	if err != nil {
 		return nil, err
@@ -201,6 +209,9 @@ func (pg *Page) Font(name Name) (*Font, error) {
 	font, err := loadFont(pg.doc, fontDict)
 	if err != nil {
 		return nil, err
+	}
+	if indirect && !font.skipCache {
+		pg.doc.cacheFont(ref, font)
 	}
 	pg.fonts[name] = font
 	return font, nil

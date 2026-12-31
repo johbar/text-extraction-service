@@ -42,6 +42,7 @@ type Font struct {
 	// Composite fonts (Type0): variable-width code sequences.
 	// toUnicode is the primary mapping regardless of font type.
 	isComposite bool
+	skipCache   bool // incomplete or unusually large font, keep page-local
 }
 
 // NextCode reads the next character code from data. Returns (code, rawBytes,
@@ -98,7 +99,7 @@ func (f *Font) decodeGlyph(code uint32) recognition {
 	if !f.isComposite && code < 256 {
 		r := f.encoding[code]
 		if r != 0 {
-			return recognition{text: string(r)}
+			return recognition{text: runeString(r)}
 		}
 	}
 	if f.outlines != nil {
@@ -118,7 +119,7 @@ func (f *Font) decodeGlyph(code uint32) recognition {
 	if f.isComposite {
 		r := rune(code)
 		if r >= 0x20 && r < 0xFFFD {
-			return recognition{text: string(r)}
+			return recognition{text: runeString(r)}
 		}
 	}
 	return recognition{}
@@ -159,6 +160,25 @@ func (f *Font) IsWordSpace(code uint32) bool {
 
 // ─── Font loading ─────────────────────────────────────────────────────────────
 
+// Font parsing tolerates missing or broken resources. If resolution failed
+// (e.g. another page was still resolving the object), let later pages retry.
+func (f *Font) resource(d *Document, dict Dict, key Name) Object {
+	obj, err := d.DictGet(dict, key)
+	if err != nil {
+		f.skipCache = true
+		return nil
+	}
+	return obj
+}
+
+func (f *Font) resourceDict(d *Document, obj Object) Dict {
+	dict := d.resolveToDict(obj)
+	if _, indirect := obj.(Ref); indirect && dict == nil {
+		f.skipCache = true
+	}
+	return dict
+}
+
 func loadFont(d *Document, dict Dict) (*Font, error) {
 	f := &Font{
 		Name:      asName(dictGet(dict, Name("Name"))),
@@ -166,63 +186,46 @@ func loadFont(d *Document, dict Dict) (*Font, error) {
 		spaceCode: 0x20,
 		defaultW:  1000,
 	}
-
-	switch f.Subtype {
-	case "Type0":
-		return loadType0Font(d, f, dict)
-	case "Type3":
-		return loadType3Font(d, f, dict)
-	default: // Type1, MMType1, TrueType, CIDFontType0, CIDFontType2
-		return loadSimpleFont(d, f, dict)
+	if st, ok := f.resource(d, dict, "ToUnicode").(*Stream); ok {
+		f.toUnicodeCMap = f.loadCMap(st, d.pools)
 	}
-}
+	if f.Subtype == "Type0" {
+		return loadType0Font(d, f, dict)
+	}
 
-// ─── Simple fonts (Type1, TrueType, MMType1) ─────────────────────────────────
-
-func loadSimpleFont(d *Document, f *Font, dict Dict) (*Font, error) {
-	// Initialize encoding from /Encoding entry or subtype default.
-	encObj, _ := d.DictGet(dict, Name("Encoding"))
+	// Simple fonts use one-byte character codes, including Type3.
+	encObj := f.resource(d, dict, "Encoding")
 	applyEncoding(f, encObj, f.Subtype)
-
-	// /Widths array indexed from /FirstChar to /LastChar.
-	firstChar := int(asInt(dictGet(dict, Name("FirstChar"))))
-	f.firstChar = firstChar
-	if wObj, err := d.DictGet(dict, Name("Widths")); err == nil {
-		if wArr, ok := wObj.(Array); ok {
-			f.widths = make([]float64, len(wArr))
-			for i, w := range wArr {
-				f.widths[i] = asFloat(w)
-			}
+	f.firstChar = int(asInt(dictGet(dict, "FirstChar")))
+	if widths, ok := f.resource(d, dict, "Widths").(Array); ok {
+		if len(widths) > 256 {
+			f.skipCache = true
+		}
+		f.widths = make([]float64, len(widths))
+		for i, w := range widths {
+			f.widths[i] = asFloat(w)
 		}
 	}
+	if f.Subtype == "Type3" {
+		return f, nil
+	}
+
 	// Default width from /FontDescriptor/MissingWidth.
-	if fdObj, err := d.DictGet(dict, Name("FontDescriptor")); err == nil {
-		if fd := d.resolveToDict(fdObj); fd != nil {
-			if f.Subtype == "TrueType" {
-				f.outlines = newOutlineFont(d, dict, fd, nil)
-				// Symbolic fonts without an explicit encoding use the font's own cmap.
-				if f.outlines != nil && asInt(fd["Flags"])&4 != 0 {
-					if _, absent := encObj.(Null); absent {
-						clear(f.encoding[:])
-					}
+	if fd := f.resourceDict(d, f.resource(d, dict, "FontDescriptor")); fd != nil {
+		if f.Subtype == "TrueType" {
+			f.outlines = newOutlineFont(d, dict, fd, nil)
+			// Symbolic fonts without an explicit encoding use the font's own cmap.
+			if f.outlines != nil && asInt(fd["Flags"])&4 != 0 {
+				if _, absent := encObj.(Null); absent {
+					clear(f.encoding[:])
 				}
 			}
-			f.defaultW = asFloat(dictGet(fd, Name("MissingWidth")))
-			if f.defaultW == 0 {
-				f.defaultW = 1000
-			}
+		}
+		f.defaultW = asFloat(dictGet(fd, Name("MissingWidth")))
+		if f.defaultW == 0 {
+			f.defaultW = 1000
 		}
 	}
-
-	// ToUnicode CMap.
-	if tuObj, err := d.DictGet(dict, Name("ToUnicode")); err == nil {
-		if st, ok := tuObj.(*Stream); ok {
-			if cm, err := loadCMap(st, d.pools); err == nil {
-				f.toUnicodeCMap = cm
-			}
-		}
-	}
-
 	return f, nil
 }
 
@@ -288,71 +291,29 @@ func applyDifferences(f *Font, diff Array) {
 	}
 }
 
-// ─── Type3 fonts ──────────────────────────────────────────────────────────────
-
-func loadType3Font(d *Document, f *Font, dict Dict) (*Font, error) {
-	// Type3 fonts use /CharProcs for rendering; for text extraction we only
-	// care about /Encoding and /ToUnicode.
-	encObj, _ := d.DictGet(dict, Name("Encoding"))
-	applyEncoding(f, encObj, "Type1")
-
-	if tuObj, err := d.DictGet(dict, Name("ToUnicode")); err == nil {
-		if st, ok := tuObj.(*Stream); ok {
-			if cm, err := loadCMap(st, d.pools); err == nil {
-				f.toUnicodeCMap = cm
-			}
-		}
-	}
-
-	// /Widths from /FontBBox or /Widths array.
-	firstChar := int(asInt(dictGet(dict, Name("FirstChar"))))
-	f.firstChar = firstChar
-	if wObj, err := d.DictGet(dict, Name("Widths")); err == nil {
-		if wArr, ok := wObj.(Array); ok {
-			f.widths = make([]float64, len(wArr))
-			for i, w := range wArr {
-				f.widths[i] = asFloat(w)
-			}
-		}
-	}
-	return f, nil
-}
-
 // ─── Type0 (composite / CID) fonts ───────────────────────────────────────────
 
 func loadType0Font(d *Document, f *Font, dict Dict) (*Font, error) {
 	f.isComposite = true
-	f.spaceCode = 0x0020 // usually
 
-	// ToUnicode CMap — the primary text-extraction mechanism for Type0.
-	if tuObj, err := d.DictGet(dict, Name("ToUnicode")); err == nil {
-		if st, ok := tuObj.(*Stream); ok {
-			if cm, err := loadCMap(st, d.pools); err == nil {
-				f.toUnicodeCMap = cm
-			}
-		}
-	}
-
-	var horizontal bool
 	// /Encoding may be a CMap stream (as opposed to a predefined CMap name).
 	// It defines code widths even when ToUnicode is absent or incomplete.
-	if encObj, err := d.DictGet(dict, Name("Encoding")); err == nil {
-		horizontal = asName(encObj) == "Identity-H"
-		if st, ok := encObj.(*Stream); ok {
-			if cm, err := loadCMap(st, d.pools); err == nil {
-				f.encodingCMap = cm
-				horizontal = !cm.vertical && asInt(st.D["WMode"]) == 0 && len(cm.cids) > 0
-			}
+	encObj := f.resource(d, dict, "Encoding")
+	horizontal := asName(encObj) == "Identity-H"
+	if st, ok := encObj.(*Stream); ok {
+		if cm := f.loadCMap(st, d.pools); cm != nil {
+			f.encodingCMap = cm
+			horizontal = !cm.vertical && asInt(st.D["WMode"]) == 0 && len(cm.cids) > 0
 		}
 	}
 
 	// Descendant fonts carry the width information.
-	descArr, _ := d.DictGet(dict, Name("DescendantFonts"))
+	descArr := f.resource(d, dict, "DescendantFonts")
 	if arr, ok := descArr.(Array); ok && len(arr) > 0 {
-		if desc := d.resolveToDict(arr[0]); desc != nil {
+		if desc := f.resourceDict(d, arr[0]); desc != nil {
 			loadCIDWidths(d, f, desc)
 			if horizontal && asName(desc["Subtype"]) == "CIDFontType2" {
-				fd := d.resolveToDict(desc["FontDescriptor"])
+				fd := f.resourceDict(d, desc["FontDescriptor"])
 				f.outlines = newOutlineFont(d, dict, fd, desc)
 			}
 		}
@@ -371,7 +332,7 @@ func loadCIDWidths(d *Document, f *Font, dict Dict) {
 		f.defaultW = 1000
 	}
 
-	wObj, _ := d.DictGet(dict, Name("W"))
+	wObj := f.resource(d, dict, "W")
 	wArr, ok := wObj.(Array)
 	if !ok {
 		return

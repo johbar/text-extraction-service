@@ -3,6 +3,7 @@ package pdf
 import (
 	"bytes"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -36,6 +37,7 @@ type TextSpan struct {
 	// TextSpan's public contract.
 	mcid          int
 	discretionary bool // isolated hyphen eligible for joining at a verified wrap
+	cell          gridCell
 }
 
 // ─── Extractor ────────────────────────────────────────────────────────────────
@@ -51,6 +53,7 @@ type extractor struct {
 	// Marked content stack (BMC/BDC … EMC).
 	mc      mcStack
 	hyphens pageHyphens
+	rules   tableRules
 	// opts controls per-call extraction behaviour (e.g. which artifact
 	// types to include). Populated from the ExtractionOptions passed to
 	// ExtractText/ExtractString.
@@ -166,6 +169,7 @@ type spanMeta struct {
 	fontSize      float64
 	mcid          int // see TextSpan.mcid
 	discretionary bool
+	cell          gridCell
 }
 
 // processStreaming is process's streaming-mode entry point: it flips the
@@ -208,6 +212,9 @@ func (e *extractor) process(cs []byte) error {
 			e.endGlyphContext()
 			if e.xobjDepth == 0 {
 				e.markStructureHyphens()
+				if !e.sawMarkedContent {
+					e.markGridCells()
+				}
 			}
 			return nil
 		}
@@ -361,6 +368,9 @@ func (e *extractor) dispatch(op string, args []csValue) { //nolint:cyclop
 			e.invalidateDeviceFontSize()
 		}
 
+	case "m", "l", "re", "h", "c", "v", "y", "S", "s", "B", "B*", "b", "b*", "n", "f", "F", "f*":
+		e.rules.path(op, args, e.gs.ctm)
+
 	// ── Text object ────────────────────────────────────────────────────────
 
 	case "BT":
@@ -502,7 +512,7 @@ func (e *extractor) dispatch(op string, args []csValue) { //nolint:cyclop
 			e.doXObject(e.csName(args[0]))
 		}
 	}
-	// All other operators (path, colour, images, …) are intentionally ignored.
+	// All other operators (colour, images, …) are intentionally ignored.
 }
 
 // resolveBDCPropsCS mirrors resolveBDCProps for a csValue operand: a Name
@@ -1106,15 +1116,6 @@ type rowSpans struct {
 	endXs []float64
 }
 
-func rowSpansFromTextSpans(spans []TextSpan) rowSpans {
-	r := rowSpans{xs: make([]float64, len(spans)), endXs: make([]float64, len(spans))}
-	for i, sp := range spans {
-		r.xs[i] = sp.X
-		r.endXs[i] = spanEndX(sp)
-	}
-	return r
-}
-
 // spanEndX mirrors assembleSpansTo's own EndX-or-estimate fallback, kept as
 // a separate copy (rather than refactoring assembleSpansTo to call it) to
 // avoid any risk of changing that already-working function's behavior.
@@ -1123,15 +1124,6 @@ func spanEndX(sp TextSpan) float64 {
 		return sp.EndX
 	}
 	return sp.X + estimateWidth(sp)
-}
-
-func rowSpansFromMeta(arena []byte, meta []spanMeta) rowSpans {
-	r := rowSpans{xs: make([]float64, len(meta)), endXs: make([]float64, len(meta))}
-	for i, m := range meta {
-		r.xs[i] = m.x
-		r.endXs[i] = metaEndX(arena, m)
-	}
-	return r
 }
 
 // metaEndX mirrors writeArenaSpans' own EndX-or-estimate fallback; kept
@@ -1380,181 +1372,6 @@ func splitRowRanges(n int, yAt func(int) float64, lineThresh float64) [][2]int {
 	return rows
 }
 
-// assembleColumnsSpans attempts multi-column-aware assembly of an already
-// Y-then-X sorted, row-partitioned slice of spans: it detects persistent
-// vertical gutters and, if found, writes each column's rows fully (in row
-// order within that column) before moving to the next column, flushing all
-// columns whenever a full-width row interrupts them. Returns false (having
-// written nothing) if no reliable column structure is found, so the caller
-// falls back to assembleSpansTo on the whole sorted slice.
-func assembleColumnsSpans(buf *bytes.Buffer, sorted []TextSpan, rowRanges [][2]int, lineThresh float64) bool {
-	if len(rowRanges) < minRowsForColumnDetection {
-		return false
-	}
-
-	// lineThresh == averageFontSize(sorted) * 0.5, so this recovers the
-	// average without a second full pass over the spans.
-	avgFontSize := lineThresh * 2
-	pageMinX, pageMaxX := math.Inf(1), math.Inf(-1)
-	rows := make([]rowSpans, len(rowRanges))
-	for i, rr := range rowRanges {
-		row := rowSpansFromTextSpans(sorted[rr[0]:rr[1]])
-		rows[i] = row
-		for j, x := range row.xs {
-			if x < pageMinX {
-				pageMinX = x
-			}
-			if row.endXs[j] > pageMaxX {
-				pageMaxX = row.endXs[j]
-			}
-		}
-	}
-
-	gutters := detectColumnGutters(rows, pageMinX, pageMaxX, avgFontSize)
-	if len(gutters) == 0 {
-		return false
-	}
-	bounds := gutterMidpoints(gutters)
-	numCols := len(bounds) + 1
-
-	colBuf := make([][]TextSpan, numCols)
-	needSep := false
-	emit := func(block []TextSpan) {
-		if len(block) == 0 {
-			return
-		}
-		if needSep {
-			buf.WriteByte('\n')
-		}
-		assembleSpansTo(buf, block, lineThresh)
-		needSep = true
-	}
-	flush := func() {
-		for c := 0; c < numCols; c++ {
-			emit(colBuf[c])
-			colBuf[c] = nil
-		}
-	}
-
-	for i, rr := range rowRanges {
-		row := rows[i]
-		rowSlice := sorted[rr[0]:rr[1]]
-		full, _ := rowIsFullWidth(row, bounds, pageMinX, pageMaxX, avgFontSize)
-		if full {
-			flush()
-			emit(rowSlice)
-			continue
-		}
-		if i > 0 && startsColumnEntry(row, bounds, sorted[rowRanges[i-1][0]].Y-rowSlice[0].Y, avgFontSize) {
-			flush()
-		}
-		// Split the row into per-column groups at large gaps between
-		// spans. A non-full-width row may still contain spans from
-		// multiple columns (e.g. a two-column page where column 1 has a
-		// name and column 2 has a question on the same line). Splitting
-		// at gaps larger than avgFontSize sends each column's text to
-		// its own buffer for column-by-column assembly.
-		groupStart := 0
-		for j := 1; j <= len(row.xs); j++ {
-			if j == len(row.xs) || row.xs[j]-row.endXs[j-1] > avgFontSize {
-				group := rowSlice[groupStart:j]
-				if len(group) > 0 {
-					gBand := bandIndex(bounds, row.xs[groupStart])
-					colBuf[gBand] = append(colBuf[gBand], group...)
-				}
-				groupStart = j
-			}
-		}
-	}
-	flush()
-	return true
-}
-
-// assembleColumnsArena is assembleColumnsSpans' streaming-mode counterpart,
-// identical in structure but operating on spanMeta/arena instead of
-// TextSpan. Kept in careful lock-step with assembleColumnsSpans for the
-// same reason as every other streaming/non-streaming pair in this file.
-func assembleColumnsArena(buf *bytes.Buffer, arena []byte, sorted []spanMeta, rowRanges [][2]int, lineThresh float64) bool {
-	if len(rowRanges) < minRowsForColumnDetection {
-		return false
-	}
-
-	avgFontSize := lineThresh * 2
-	pageMinX, pageMaxX := math.Inf(1), math.Inf(-1)
-	rows := make([]rowSpans, len(rowRanges))
-	for i, rr := range rowRanges {
-		row := rowSpansFromMeta(arena, sorted[rr[0]:rr[1]])
-		rows[i] = row
-		for j, x := range row.xs {
-			if x < pageMinX {
-				pageMinX = x
-			}
-			if row.endXs[j] > pageMaxX {
-				pageMaxX = row.endXs[j]
-			}
-		}
-	}
-
-	gutters := detectColumnGutters(rows, pageMinX, pageMaxX, avgFontSize)
-	if len(gutters) == 0 {
-		return false
-	}
-	bounds := gutterMidpoints(gutters)
-	numCols := len(bounds) + 1
-
-	colBuf := make([][]spanMeta, numCols)
-	needSep := false
-	emit := func(block []spanMeta) {
-		if len(block) == 0 {
-			return
-		}
-		if needSep {
-			buf.WriteByte('\n')
-		}
-		writeArenaSpans(buf, arena, block, lineThresh)
-		needSep = true
-	}
-	flush := func() {
-		for c := 0; c < numCols; c++ {
-			emit(colBuf[c])
-			colBuf[c] = nil
-		}
-	}
-
-	for i, rr := range rowRanges {
-		row := rows[i]
-		rowSlice := sorted[rr[0]:rr[1]]
-		full, _ := rowIsFullWidth(row, bounds, pageMinX, pageMaxX, avgFontSize)
-		if full {
-			flush()
-			emit(rowSlice)
-			continue
-		}
-		if i > 0 && startsColumnEntry(row, bounds, sorted[rowRanges[i-1][0]].y-rowSlice[0].y, avgFontSize) {
-			flush()
-		}
-		// Split the row into per-column groups at large gaps between
-		// spans. A non-full-width row may still contain spans from
-		// multiple columns (e.g. a two-column page where column 1 has a
-		// name and column 2 has a question on the same line). Splitting
-		// at gaps larger than avgFontSize sends each column's text to
-		// its own buffer for column-by-column assembly.
-		groupStart := 0
-		for j := 1; j <= len(row.xs); j++ {
-			if j == len(row.xs) || row.xs[j]-row.endXs[j-1] > avgFontSize {
-				group := rowSlice[groupStart:j]
-				if len(group) > 0 {
-					gBand := bandIndex(bounds, row.xs[groupStart])
-					colBuf[gBand] = append(colBuf[gBand], group...)
-				}
-				groupStart = j
-			}
-		}
-	}
-	flush()
-	return true
-}
-
 // ─── Structure tree ordering ───────────────────────────────────────────────────
 //
 // A PDF's structure tree (/StructTreeRoot) exists specifically to encode
@@ -1605,10 +1422,28 @@ func structTreeRanks(n int, mcidAt func(i int) int, mcidOrder map[int]int) []int
 	return ranks
 }
 
-// structTreeOrderIndex returns a permutation of [0,n) sorted by (rank
-// ascending, original index ascending) — the order structure-tree-covered
-// pages use in place of visual sort or content-stream order.
-func structTreeOrderIndex(ranks []int) []int {
+// Most tagged pages are already drawn in reading order. An unresolved
+// MCID carries the previous rank, so only a decrease in a resolved rank
+// can require sorting. Avoid even allocating the ranks in the common case.
+func structTreeOrderIndex(n int, mcidAt func(int) int, mcidOrder map[int]int) []int {
+	last := -1
+	for i := 0; i < n; i++ {
+		id := mcidAt(i)
+		if id < 0 {
+			continue
+		}
+		if rank, ok := mcidOrder[id]; ok {
+			if rank < last {
+				return sortedRankIndices(structTreeRanks(n, mcidAt, mcidOrder))
+			}
+			last = rank
+		}
+	}
+	return nil
+}
+
+// Sort by rank, breaking ties by original index.
+func sortedRankIndices(ranks []int) []int {
 	idx := make([]int, len(ranks))
 	for i := range idx {
 		idx[i] = i
@@ -1622,15 +1457,24 @@ func structTreeOrderIndex(ranks []int) []int {
 	return idx
 }
 
-// orderSpansByStructTree returns a new slice with spans reordered into
-// structure-tree order. mcidOrder must be non-empty (callers check this via
-// BuildMCIDOrder's nil-if-nothing-resolves return before calling).
+// orderSpansByStructTree returns spans in structure-tree order, reusing
+// the original slice when no changes are needed.
 func orderSpansByStructTree(spans []TextSpan, mcidOrder map[int]int) []TextSpan {
 	if len(spans) < 2 {
 		return spans
 	}
-	ranks := structTreeRanks(len(spans), func(i int) int { return spans[i].mcid }, mcidOrder)
-	idx := structTreeOrderIndex(ranks)
+	idx := structTreeOrderIndex(len(spans), func(i int) int { return spans[i].mcid }, mcidOrder)
+	if idx == nil {
+		// With the identity permutation only the endpoints lack both
+		// neighbours required by adjacentInSource. Leave the input intact.
+		last := len(spans) - 1
+		if spans[0].discretionary || spans[last].discretionary {
+			spans = slices.Clone(spans)
+			spans[0].discretionary = false
+			spans[last].discretionary = false
+		}
+		return spans
+	}
 	ordered := make([]TextSpan, len(spans))
 	for i, ix := range idx {
 		ordered[i] = spans[ix]
@@ -1655,8 +1499,12 @@ func orderMetaByStructTree(meta []spanMeta, mcidOrder map[int]int) []spanMeta {
 	if len(meta) < 2 {
 		return meta
 	}
-	ranks := structTreeRanks(len(meta), func(i int) int { return meta[i].mcid }, mcidOrder)
-	idx := structTreeOrderIndex(ranks)
+	idx := structTreeOrderIndex(len(meta), func(i int) int { return meta[i].mcid }, mcidOrder)
+	if idx == nil {
+		meta[0].discretionary = false
+		meta[len(meta)-1].discretionary = false
+		return meta
+	}
 	reordered := make([]spanMeta, len(meta))
 	for i, ix := range idx {
 		reordered[i] = meta[ix]
@@ -1767,29 +1615,25 @@ func writeAssembledSpans(buf *bytes.Buffer, spans []TextSpan, preserveOrder bool
 	lineThresh := averageFontSize(spans) * 0.5
 
 	if preserveOrder {
-		assembleSpansTo(buf, spans, lineThresh)
+		assembleSpansTo(buf, spans, lineThresh, false)
 		return
 	}
 
-	sorted := make([]TextSpan, len(spans))
-	for dst, src := range visualOrder(len(spans),
-		func(i int) float64 { return spans[i].Y },
-		func(i int) float64 { return spans[i].X }, lineThresh) {
-		sorted[dst] = spans[src]
+	geometry := spanGeometry[TextSpan]{
+		cell: func(s TextSpan) gridCell { return s.cell },
+		x:    func(s TextSpan) float64 { return s.X },
+		y:    func(s TextSpan) float64 { return s.Y },
+		endX: spanEndX,
 	}
-
-	rowRanges := splitRowRanges(len(sorted), func(i int) float64 { return sorted[i].Y }, lineThresh)
-	if assembleColumnsSpans(buf, sorted, rowRanges, lineThresh) {
-		return
-	}
-	assembleSpansTo(buf, sorted, lineThresh)
+	geometry.writeVisualBlocks(buf, spans, lineThresh,
+		func(block []TextSpan, cell bool) { assembleSpansTo(buf, block, lineThresh, cell) })
 }
 
 // assembleSpansTo writes an already-ordered slice of spans into buf,
 // inserting '\n' on significant Y changes and ' ' on genuine inter-word gaps.
 // Runs of ASCII spaces in the source text are collapsed to a single space; see
 // writeSpanText for why that is necessary.
-func assembleSpansTo(buf *bytes.Buffer, spans []TextSpan, lineThresh float64) {
+func assembleSpansTo(buf *bytes.Buffer, spans []TextSpan, lineThresh float64, cell bool) {
 	prevY := spans[0].Y
 	prevEndX := math.Inf(-1)
 	prevStartX := math.Inf(1)
@@ -1804,9 +1648,8 @@ func assembleSpansTo(buf *bytes.Buffer, spans []TextSpan, lineThresh float64) {
 		}
 		if newLine {
 			if !joinNext {
-				buf.WriteByte('\n')
+				lastSpace = writeLineBreak(buf, cell, lastSpace)
 			}
-			lastSpace = false
 			prevY = sp.Y
 		} else if prevEndX != math.Inf(-1) {
 			gap := sp.X - prevEndX
@@ -1963,25 +1806,21 @@ func writeAssembledArena(buf *bytes.Buffer, arena []byte, meta []spanMeta, prese
 	lineThresh := averageFontSizeMeta(meta) * 0.5
 
 	if preserveOrder {
-		writeArenaSpans(buf, arena, meta, lineThresh)
+		writeArenaSpans(buf, arena, meta, lineThresh, false)
 		return
 	}
 
-	sorted := make([]spanMeta, len(meta))
-	for dst, src := range visualOrder(len(meta),
-		func(i int) float64 { return meta[i].y },
-		func(i int) float64 { return meta[i].x }, lineThresh) {
-		sorted[dst] = meta[src]
+	geometry := spanGeometry[spanMeta]{
+		cell: func(m spanMeta) gridCell { return m.cell },
+		x:    func(m spanMeta) float64 { return m.x },
+		y:    func(m spanMeta) float64 { return m.y },
+		endX: func(m spanMeta) float64 { return metaEndX(arena, m) },
 	}
-
-	rowRanges := splitRowRanges(len(sorted), func(i int) float64 { return sorted[i].y }, lineThresh)
-	if assembleColumnsArena(buf, arena, sorted, rowRanges, lineThresh) {
-		return
-	}
-	writeArenaSpans(buf, arena, sorted, lineThresh)
+	geometry.writeVisualBlocks(buf, meta, lineThresh,
+		func(block []spanMeta, cell bool) { writeArenaSpans(buf, arena, block, lineThresh, cell) })
 }
 
-func writeArenaSpans(buf *bytes.Buffer, arena []byte, meta []spanMeta, lineThresh float64) {
+func writeArenaSpans(buf *bytes.Buffer, arena []byte, meta []spanMeta, lineThresh float64, cell bool) {
 	prevY := meta[0].y
 	prevEndX := math.Inf(-1)
 	prevStartX := math.Inf(1)
@@ -1997,9 +1836,8 @@ func writeArenaSpans(buf *bytes.Buffer, arena []byte, meta []spanMeta, lineThres
 		}
 		if newLine {
 			if !joinNext {
-				buf.WriteByte('\n')
+				lastSpace = writeLineBreak(buf, cell, lastSpace)
 			}
-			lastSpace = false
 			prevY = m.y
 		} else if prevEndX != math.Inf(-1) {
 			gap := m.x - prevEndX

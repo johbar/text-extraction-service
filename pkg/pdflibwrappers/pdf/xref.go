@@ -22,6 +22,12 @@ type xrefEntry struct {
 type xrefTable struct {
 	entries map[int]*xrefEntry
 
+	// Keep one large, contiguous classic subsection as a view into the
+	// PDF. Later revisions are read first, so entries already in the map
+	// take precedence, including free entries that mask older objects.
+	firstRow int
+	rows     []byte
+
 	// visited records byte offsets of xref sections already parsed during
 	// this document's Open, guarding against a /Prev chain that cycles
 	// back on itself (e.g. a crafted or corrupted incremental-update chain
@@ -102,6 +108,42 @@ func (d *Document) parseXRef(offset int64) error {
 
 // ─── Traditional xref table ──────────────────────────────────────────────────
 
+const (
+	xrefRowBytes = 20
+	// Small tables cost little to materialize. Reserve the lazy range for
+	// a large base table even when small incremental updates precede it.
+	minLazyXRefRows = 4096
+)
+
+func (x *xrefTable) hasRow(num int) bool {
+	return num >= x.firstRow && num-x.firstRow < len(x.rows)/xrefRowBytes
+}
+
+func (x *xrefTable) lookup(num int) (xrefEntry, bool) {
+	if e := x.entries[num]; e != nil {
+		return *e, true
+	}
+	if !x.hasRow(num) {
+		return xrefEntry{}, false
+	}
+	start := (num - x.firstRow) * xrefRowBytes
+	return parseXRefRow(x.rows[start : start+xrefRowBytes]), true
+}
+
+func parseXRefRow(line []byte) xrefEntry {
+	e := xrefEntry{
+		offset: parseIntBytes(trimWSBytes(line[:10])),
+		gen:    int(parseIntBytes(trimWSBytes(line[11:16]))),
+	}
+	for _, c := range line[17:] {
+		if c == 'f' || c == 'n' {
+			e.free = c == 'f'
+			break
+		}
+	}
+	return e
+}
+
 func (d *Document) parseXRefTable(offset int64) error {
 	lex := NewLexer(d.data, int(offset))
 
@@ -116,7 +158,7 @@ func (d *Document) parseXRefTable(offset int64) error {
 		if t.Kind == TokKeyword && string(t.Bytes) == "trailer" {
 			break
 		}
-		if t.Kind == TokEOF {
+		if t.Kind == TokEOF || (t.Kind == TokKeyword && len(t.Bytes) == 0) {
 			return fmt.Errorf("pdf/xref: table ended without trailer")
 		}
 		if t.Kind != TokInteger {
@@ -130,7 +172,7 @@ func (d *Document) parseXRefTable(offset int64) error {
 		}
 		count := int(t2.Integer)
 
-		// Entries are fixed-width 20 bytes: "oooooooooo ggggg t \r\n"
+		// Entries are fixed-width 20 bytes, including the line ending.
 		// Skip one newline that follows the 'count' token.
 		pos := lex.Pos()
 		if pos < len(d.data) && d.data[pos] == ' ' {
@@ -143,34 +185,34 @@ func (d *Document) parseXRefTable(offset int64) error {
 			pos++
 		}
 
-		for i := 0; i < count; i++ {
-			if pos+20 > len(d.data) {
-				break
-			}
-			line := d.data[pos : pos+20]
-			pos += 20
-			objNum := firstObj + i
-
-			// Already have a newer entry (later xref section wins).
-			if _, exists := d.xref.entries[objNum]; exists {
-				continue
-			}
-			off := parseIntBytes(trimWSBytes(line[0:10]))
-			gen := int(parseIntBytes(trimWSBytes(line[11:16])))
-			typ := byte('n')
-			for _, c := range line[17:] {
-				if c == 'f' || c == 'n' {
-					typ = c
-					break
+		if firstObj < 0 || count < 0 {
+			return fmt.Errorf("pdf/xref: negative subsection start or count")
+		}
+		// Bound the count before multiplying. Keep complete rows even if a
+		// malformed PDF ends partway through the declared subsection.
+		n := min(count, (len(d.data)-pos)/xrefRowBytes)
+		end := pos + n*xrefRowBytes
+		if n >= minLazyXRefRows && d.xref.rows == nil {
+			d.xref.firstRow = firstObj
+			d.xref.rows = d.data[pos:end]
+		} else {
+			for i := 0; i < n; i++ {
+				num := firstObj + i
+				if num < firstObj {
+					return fmt.Errorf("pdf/xref: object number overflow")
 				}
-			}
-			d.xref.entries[objNum] = &xrefEntry{
-				offset: off,
-				gen:    gen,
-				free:   typ == 'f',
+				if d.xref.entries[num] != nil || d.xref.hasRow(num) {
+					continue // newer entry wins
+				}
+				start := pos + i*xrefRowBytes
+				e := parseXRefRow(d.data[start : start+xrefRowBytes])
+				d.xref.entries[num] = &e
 			}
 		}
-		lex.SetPos(pos)
+		if n != count {
+			return fmt.Errorf("pdf/xref: truncated subsection")
+		}
+		lex.SetPos(end)
 	}
 
 	// Parse trailer dictionary.
@@ -271,7 +313,7 @@ func (d *Document) parseXRefStream(offset int64) error {
 			if objNum < firstObj { // integer overflow
 				break
 			}
-			if _, exists := d.xref.entries[objNum]; exists {
+			if d.xref.entries[objNum] != nil || d.xref.hasRow(objNum) {
 				continue // first seen wins (newest xref processed first)
 			}
 

@@ -446,6 +446,7 @@ func StructTreeCoversPage(doc *Document, pageRef Ref) bool {
 // orphanMCIDs/orphanCovered hold entries whose page couldn't be determined
 // from /Pg anywhere in their ancestor chain — see BuildMCIDMap's doc comment.
 type structIndex struct {
+	parentTree  Object // for page-local discretionary hyphen checks
 	mcidMaps    map[Ref]map[int]string
 	covered     map[Ref]bool
 	orphanMCIDs map[int]string
@@ -475,7 +476,39 @@ func (d *Document) structIndex() *structIndex {
 }
 
 func buildStructIndex(doc *Document) *structIndex {
-	idx := &structIndex{
+	catalog, err := doc.Catalog()
+	if err != nil || catalog["StructTreeRoot"] == nil {
+		return &structIndex{}
+	}
+	w := newStructWalker(doc)
+	root, _ := doc.readStructureObject(catalog["StructTreeRoot"], true).(Dict)
+	return w.indexRoot(root)
+}
+
+// Bound work separately from index growth. A shared subtree can be reached
+// exponentially often even at modest depth. Only track the current path so
+// a legitimately shared reference can inherit a different page or text.
+type structWalker struct {
+	doc       *Document
+	idx       *structIndex
+	active    map[int]bool
+	nodesLeft int
+	mcidsLeft int
+	textLeft  int
+}
+
+func newStructWalker(doc *Document) *structWalker {
+	return &structWalker{
+		doc:       doc,
+		active:    make(map[int]bool),
+		nodesLeft: 4 << 20,
+		mcidsLeft: 1 << 20,
+		textLeft:  16 << 20,
+	}
+}
+
+func (w *structWalker) indexRoot(root Dict) *structIndex {
+	w.idx = &structIndex{
 		mcidMaps:    make(map[Ref]map[int]string),
 		covered:     make(map[Ref]bool),
 		orphanMCIDs: make(map[int]string),
@@ -483,58 +516,39 @@ func buildStructIndex(doc *Document) *structIndex {
 		nextOrder:   make(map[Ref]int),
 		orphanOrder: make(map[int]int),
 	}
-	catalog, err := doc.Catalog()
-	if err != nil {
-		return idx
+	if !w.walk(root["K"], Ref{}, "", 0) {
+		// A partial index could suppress glyphs or reorder only part of a page.
+		// Fall back to the same behavior as an unindexed document.
+		return &structIndex{}
 	}
-	strRootObj, err := doc.DictGet(catalog, Name("StructTreeRoot"))
-	if err != nil {
-		return idx
-	}
-	strRoot := doc.resolveToDict(strRootObj)
-	if strRoot == nil {
-		return idx
-	}
-	walkStructTreeOnce(doc, strRoot[Name("K")], Ref{}, "", idx, 0)
-	if len(idx.orphanMCIDs) == 0 && !idx.orphanCovered {
-		idx.orphanMCIDs = nil
-	}
-	return idx
+	w.idx.parentTree = root["ParentTree"]
+	return w.idx
 }
 
-// walkStructTreeOnce walks the whole structure tree exactly once, bucketing
-// every MCR it finds by page instead of filtering for a single target page
-// the way the old per-page walker did. inheritedPage is the zero Ref until
-// some ancestor structure element or MCR establishes one via /Pg; depth
-// guards against pathological or cyclic trees in malformed PDFs.
-//
-// Object number 0 is reserved in every PDF (always the free-list head,
-// never a real indirect object), which makes the zero Ref a safe sentinel
-// for "no page determined yet" — it can never collide with a genuine page
-// reference.
-//
-// This also implements /Pg inheritance from ancestor structure elements
-// (not just from an MCR's own /Pg), which the old design never did — a
-// real, spec-allowed feature (PDF 32000-1:2008 §14.7.2), and the natural
-// way to give this single-pass walk a page context to bucket ambiguous
-// descendants under.
-func walkStructTreeOnce(doc *Document, obj Object, inheritedPage Ref, inheritedActualText string, idx *structIndex, depth int) {
-	if depth > 256 {
-		return
+// Walk /K once, carrying /Pg and /ActualText down the tree. A zero Ref
+// means no page was established by an ancestor. Return false on exhaustion
+// so the caller can discard all partial results.
+func (w *structWalker) walk(obj Object, inheritedPage Ref, inheritedActualText string, depth int) bool {
+	if w.nodesLeft <= 0 || depth > 256 {
+		return false
 	}
+	w.nodesLeft--
 	if ref, ok := obj.(Ref); ok {
-		resolved, err := doc.Resolve(ref)
-		if err != nil {
-			return
+		if w.active[ref.Num] {
+			return true
 		}
-		obj = resolved
+		w.active[ref.Num] = true
+		defer delete(w.active, ref.Num)
+		obj = w.doc.structureObject(ref)
 	}
 
 	switch v := obj.(type) {
 
 	case Array:
 		for _, item := range v {
-			walkStructTreeOnce(doc, item, inheritedPage, inheritedActualText, idx, depth+1)
+			if !w.walk(item, inheritedPage, inheritedActualText, depth+1) {
+				return false
+			}
 		}
 
 	case Dict:
@@ -546,7 +560,7 @@ func walkStructTreeOnce(doc *Document, obj Object, inheritedPage Ref, inheritedA
 				page = pgRef
 			}
 			mcid := int(asInt(v[Name("MCID")]))
-			idx.recordMCID(page, mcid, inheritedActualText)
+			return w.record(page, mcid, inheritedActualText)
 
 		case "OBJR":
 			// Object Reference (e.g. annotation) — no MCIDs here.
@@ -562,11 +576,15 @@ func walkStructTreeOnce(doc *Document, obj Object, inheritedPage Ref, inheritedA
 			actualText := inheritedActualText
 			if at, ok := v[Name("ActualText")]; ok {
 				if s := pdfStringToUnicode(at); s != "" {
+					w.textLeft -= len(s)
+					if w.textLeft < 0 {
+						return false
+					}
 					actualText = s
 				}
 			}
 			if kObj, ok := v[Name("K")]; ok {
-				walkStructTreeOnce(doc, kObj, page, actualText, idx, depth+1)
+				return w.walk(kObj, page, actualText, depth+1)
 			}
 		}
 
@@ -580,12 +598,24 @@ func walkStructTreeOnce(doc *Document, obj Object, inheritedPage Ref, inheritedA
 		// Previously a no-op — meaning such MCIDs got neither an
 		// ActualText mapping nor an order rank at all; both are now
 		// recorded via the same path the MCR case above uses.
-		idx.recordMCID(inheritedPage, int(v), inheritedActualText)
+		return w.record(inheritedPage, int(v), inheritedActualText)
 	}
+	return true
+}
+
+func (w *structWalker) record(page Ref, mcid int, text string) bool {
+	// Each distinct page needs its own maps. Bound spurious /Pg references
+	// independently of the total MCID count.
+	if w.mcidsLeft <= 0 || (page != (Ref{}) && len(w.idx.covered) >= 1<<16 && !w.idx.covered[page]) {
+		return false
+	}
+	w.mcidsLeft--
+	w.idx.recordMCID(page, mcid, text)
+	return true
 }
 
 // recordMCID registers mcid's page coverage, order rank, and (if any)
-// ActualText mapping in idx. Shared by walkStructTreeOnce's MCR and
+// ActualText mapping in idx. Shared by the walker's MCR and
 // bare-Integer cases, which reach the same registration logic via two
 // different tree shapes (an MCR dict's /MCID, or a raw integer under /K).
 //

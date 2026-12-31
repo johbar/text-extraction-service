@@ -14,12 +14,14 @@ import (
 // Call Close() when done to release the underlying memory.
 type Document struct {
 	glyphs           glyphCache
+	fonts            fontCache // parsed indirect fonts, protected by mu
 	ptErr            error
 	f                *os.File
 	objCache         map[int]Object
 	pools            *pools
 	pt               *pageTree
 	stmCache         map[int]*objStream
+	structureStreams structureStreams // protected by stmMu
 	structIndexCache *structIndex
 	trailer          Dict
 	xref             xrefTable
@@ -160,6 +162,12 @@ func (d *Document) close() error {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.fonts = fontCache{}
+	d.xref.rows = nil
+	d.structureStreams = structureStreams{}
+	if d.structIndexCache != nil {
+		*d.structIndexCache = structIndex{}
+	}
 	if d.data != nil {
 		if d.ownsMmap {
 			mappedBytes := mmap.MMap(d.data)
@@ -292,7 +300,7 @@ func (d *Document) resolveToDict(o Object) Dict {
 // ─── Low-level object loading ─────────────────────────────────────────────────
 
 func (d *Document) loadObject(num int) (Object, error) {
-	e, ok := d.xref.entries[num]
+	e, ok := d.xref.lookup(num)
 	if !ok {
 		return Null{}, nil // treat missing as null, not an error
 	}
@@ -300,38 +308,29 @@ func (d *Document) loadObject(num int) (Object, error) {
 		return Null{}, nil
 	}
 	if e.compressed {
-		return d.loadCompressedObject(num, e)
+		return d.loadCompressedObject(num, &e)
 	}
 
-	src := d.data
-	if e.offset < 0 || int(e.offset) >= len(src) {
+	if e.offset < 0 || e.offset >= int64(len(d.data)) {
 		return Null{}, fmt.Errorf("pdf: object %d: offset %d out of range", num, e.offset)
 	}
-
-	p := NewParser(src, int(e.offset), d)
-
-	// Expect: objNum gen obj <value> endobj
-	t1 := p.next()
-	t2 := p.next()
-	t3 := p.next()
-	_ = t1
-	_ = t2
-	if t3.Kind != TokKeyword || string(t3.Bytes) != "obj" {
-		// Tolerate: some generators put the object at a slightly wrong offset.
-		// Re-try from offset, hoping the first thing is already the value.
-		p2 := NewParser(src, int(e.offset), d)
-		obj, err := p2.ParseObject(false)
-		if err != nil {
-			return Null{}, fmt.Errorf("pdf: object %d: %w", num, err)
-		}
-		return obj, nil
-	}
-
+	p := NewParser(d.data, int(e.offset), d)
+	p.skipObjectHeader()
 	obj, err := p.ParseObject(false)
 	if err != nil {
 		return Null{}, fmt.Errorf("pdf: object %d: %w", num, err)
 	}
 	return obj, nil
+}
+
+// Some generators point directly at the value instead of the N G obj header.
+func (p *Parser) skipObjectHeader() {
+	start := p.Pos()
+	p.next() // object number
+	p.next() // generation
+	if t := p.next(); t.Kind != TokKeyword || string(t.Bytes) != "obj" {
+		p.lex.SetPos(start)
+	}
 }
 
 // objStream holds the pre-decoded objects from a single ObjStm.
@@ -343,8 +342,15 @@ type objStream struct {
 func (d *Document) loadCompressedObject(num int, e *xrefEntry) (Object, error) {
 	d.stmMu.Lock()
 	stm, ok := d.stmCache[e.objStmNum]
+	decoded := d.structureStreams.get(e.objStmNum)
 	d.stmMu.Unlock()
 
+	// Page resources sometimes share a stream with structure elements.
+	// Resolve still caches the requested object, without decoding the
+	// stream again or materializing its unrelated structure dictionaries.
+	if !ok && decoded != nil {
+		return decoded.object(d, e.objStmIdx, false)
+	}
 	if !ok {
 		var err error
 		stm, err = d.parseObjStm(e.objStmNum)
@@ -356,13 +362,30 @@ func (d *Document) loadCompressedObject(num int, e *xrefEntry) (Object, error) {
 		d.stmMu.Unlock()
 	}
 
+	return stm.object(e)
+}
+
+func (stm *objStream) object(e *xrefEntry) (Object, error) {
 	if e.objStmIdx < 0 || e.objStmIdx >= len(stm.objects) {
 		return Null{}, fmt.Errorf("pdf: ObjStm %d: index %d out of range", e.objStmNum, e.objStmIdx)
 	}
 	return stm.objects[e.objStmIdx], nil
 }
 
-func (d *Document) parseObjStm(stmNum int) (*objStream, error) {
+// decodedObjStream keeps the header offsets so callers can parse individual
+// objects without materializing the entire stream.
+type decodedObjStream struct {
+	num           int
+	data          []byte
+	nums, offsets []int
+}
+
+func (d *Document) decodeObjStm(stmNum int) (*decodedObjStream, error) {
+	// Object streams must themselves be ordinary, uncompressed objects.
+	// Following a compressed entry here could recurse through a cycle.
+	if entry, ok := d.xref.lookup(stmNum); ok && entry.compressed {
+		return nil, fmt.Errorf("object stream %d is itself compressed", stmNum)
+	}
 	stmObj, err := d.loadObject(stmNum)
 	if err != nil {
 		return nil, err
@@ -401,20 +424,19 @@ func (d *Document) parseObjStm(stmNum int) (*objStream, error) {
 		offsets[i] = int(t2.Integer) + first
 	}
 
-	objects := make([]Object, n)
-	for i := 0; i < n; i++ {
-		if offsets[i] >= len(decoded) {
-			continue
-		}
-		op := NewParser(decoded, offsets[i], d)
-		obj, err := op.ParseObject(false)
-		if err != nil {
-			continue // skip corrupt entries
-		}
-		objects[i] = obj
-	}
+	return &decodedObjStream{num: stmNum, data: decoded, nums: nums, offsets: offsets}, nil
+}
 
-	return &objStream{nums: nums, objects: objects}, nil
+func (d *Document) parseObjStm(stmNum int) (*objStream, error) {
+	stream, err := d.decodeObjStm(stmNum)
+	if err != nil {
+		return nil, err
+	}
+	objects := make([]Object, len(stream.offsets))
+	for i := range stream.offsets {
+		objects[i], _ = stream.object(d, i, false)
+	}
+	return &objStream{nums: stream.nums, objects: objects}, nil
 }
 
 // ─── Page tree ────────────────────────────────────────────────────────────────

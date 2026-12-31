@@ -430,3 +430,16 @@ func TestSpansToString(t *testing.T) {
 		t.Errorf("expected newline for second line: %q", s)
 	}
 }
+
+func TestCMapRuneStrings(t *testing.T) {
+	cm := &cmap{
+		singles: map[uint32]rune{0: 0, 1: 'ä', 2: '€', 3: '𐐀', 4: -1},
+		strings: map[uint32]string{5: "ffi"},
+		ranges:  []cmapRange{{lo: 6, hi: 8, firstRune: 0xfe}},
+	}
+	for code, want := range []string{"\x00", "ä", "€", "𐐀", "�", "ffi", "þ", "ÿ", "Ā"} {
+		if got, ok := cm.lookupString(uint32(code)); !ok || got != want {
+			t.Errorf("code %d = %q, %v, want %q", code, got, ok, want)
+		}
+	}
+}

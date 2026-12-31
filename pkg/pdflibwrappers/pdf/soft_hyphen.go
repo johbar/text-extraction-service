@@ -104,17 +104,16 @@ func (pg *Page) hasSoftHyphenParent(parents Array, id int) bool {
 	if id < 0 || id >= len(parents) {
 		return false
 	}
-	d := pg.doc
-	elem := d.resolveToDict(parents[id])
+	elem, _ := pg.doc.structureObject(parents[id]).(Dict)
 	page, ok := elem["Pg"].(Ref)
 	if !ok || page != pg.ref {
 		return false
 	}
-	k, _ := d.DictGet(elem, "K")
+	k := pg.doc.structureObject(elem["K"])
 	if k != Integer(id) {
 		return false
 	}
-	at, _ := d.DictGet(elem, "ActualText")
+	at := pg.doc.structureObject(elem["ActualText"])
 	return pdfStringToUnicode(at) == softHyphen
 }
 
@@ -126,19 +125,15 @@ func (pg *Page) structureParents() Array {
 	if !ok || key < 0 {
 		return nil
 	}
-	catalog, _ := d.Catalog()
-	root := d.resolveToDict(catalog["StructTreeRoot"])
-	node := d.resolveToDict(root["ParentTree"])
+	// Reuse number tree branches across pages, but keep the per-page
+	// arrays and the individual structure elements out of the document cache.
+	node := d.resolveToDict(d.structIndex().parentTree)
 	for depth := 0; node != nil && depth < 32; depth++ {
 		obj, _ := d.DictGet(node, "Nums")
 		if nums, ok := obj.(Array); ok {
 			for i := 0; i+1 < len(nums); i += 2 {
 				if nums[i] == key {
-					values := nums[i+1]
-					if ref, ok := values.(Ref); ok {
-						values, _ = d.Resolve(ref)
-					}
-					parents, _ := values.(Array)
+					parents, _ := pg.doc.structureObject(nums[i+1]).(Array)
 					return parents
 				}
 			}

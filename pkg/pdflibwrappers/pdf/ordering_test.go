@@ -455,3 +455,66 @@ func TestExtractStringVisualOrderNoMarkedContent(t *testing.T) {
 		t.Errorf("visual sort: 'First' (Y=700, higher) should precede 'Second' (Y=680), got: %q", got)
 	}
 }
+
+func TestStructTreeAlreadyOrdered(t *testing.T) {
+	// Leading, unknown and untagged MCIDs do not introduce a decrease.
+	// Compare ranks, not MCID values, and allow repeated ranks.
+	order := map[int]int{8: 0, 2: 1}
+	ids := []int{-1, 8, 99, 8, 2, -1}
+	spans := make([]TextSpan, len(ids))
+	meta := make([]spanMeta, len(ids))
+	for i, id := range ids {
+		spans[i] = TextSpan{mcid: id, discretionary: i == 2}
+		meta[i] = spanMeta{mcid: id, discretionary: i == 2}
+	}
+	got := orderSpansByStructTree(spans, order)
+	stream := orderMetaByStructTree(meta, order)
+	if &got[0] != &spans[0] || &stream[0] != &meta[0] {
+		t.Fatal("already ordered spans should reuse their backing arrays")
+	}
+	if !got[2].discretionary || !stream[2].discretionary {
+		t.Fatal("lost a discretionary hyphen with unchanged neighbours")
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		orderSpansByStructTree(spans, order)
+		orderMetaByStructTree(meta, order)
+	}); allocs != 0 {
+		t.Errorf("already ordered paths allocated %.1f times per run", allocs)
+	}
+
+	last := len(ids) - 1
+	spans[0].discretionary, spans[last].discretionary = true, true
+	meta[0].discretionary, meta[last].discretionary = true, true
+	got = orderSpansByStructTree(spans, order)
+	stream = orderMetaByStructTree(meta, order)
+	if got[0].discretionary || got[last].discretionary || stream[0].discretionary || stream[last].discretionary {
+		t.Fatal("a boundary hyphen has no neighbour on one side")
+	}
+	if !spans[0].discretionary || !spans[last].discretionary || &stream[0] != &meta[0] {
+		t.Fatal("expected unchanged input spans and in-place streaming metadata")
+	}
+}
+
+func TestStructTreeRankDecrease(t *testing.T) {
+	order := map[int]int{3: 0, 4: 1, 5: 2}
+	ids := []int{-1, 4, 99, 4, 5, 3, -1}
+	spans := make([]TextSpan, len(ids))
+	meta := make([]spanMeta, len(ids))
+	for i, id := range ids {
+		spans[i] = TextSpan{mcid: id, X: float64(i), discretionary: true}
+		meta[i] = spanMeta{mcid: id, start: i, discretionary: true}
+	}
+	got := orderSpansByStructTree(spans, order)
+	stream := orderMetaByStructTree(meta, order)
+	// Leading unresolved spans stay first. Unknown MCIDs follow the
+	// previous rank and equal ranks stay in their original order.
+	for i, src := range []int{0, 5, 6, 1, 2, 3, 4} {
+		if int(got[i].X) != src || stream[i].start != src {
+			t.Errorf("index %d: span source %v, metadata source %d, want %d", i, got[i].X, stream[i].start, src)
+		}
+		want := src == 2 || src == 3
+		if got[i].discretionary != want || stream[i].discretionary != want {
+			t.Errorf("source %d: expected discretionary = %v", src, want)
+		}
+	}
+}
