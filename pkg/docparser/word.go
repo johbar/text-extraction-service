@@ -91,6 +91,7 @@ func writeText(d *docStreams, w io.Writer) error {
 	}
 
 	// ── 3. Stream each piece to w ─────────────────────────────────────────────
+	var fields fieldFilter
 	for _, p := range pieces {
 		cpStart := p.cpStart
 		cpEnd := p.cpEnd
@@ -108,7 +109,7 @@ func writeText(d *docStreams, w io.Writer) error {
 			continue
 		}
 
-		if err := writePiece(wd, w, p.fc, p.compressed, nChars); err != nil {
+		if err := writePiece(wd, w, p.fc, p.compressed, nChars, &fields); err != nil {
 			// Soft error: skip a corrupt/truncated piece rather than aborting.
 			// Returning the error here would be equally reasonable; adjust to
 			// taste depending on how strict you want the extractor to be.
@@ -198,7 +199,7 @@ func parsePlcPcd(clx []byte) ([]piece, error) {
 // writePiece reads one piece from the WordDocument stream via ReaderAt and
 // writes the decoded, filtered text to w. No intermediate string is built;
 // the piece bytes flow directly from the reader through the decoder to the writer.
-func writePiece(wd io.ReaderAt, w io.Writer, fc uint32, compressed bool, nChars uint32) error {
+func writePiece(wd io.ReaderAt, w io.Writer, fc uint32, compressed bool, nChars uint32, fields *fieldFilter) error {
 	if compressed {
 		// 1 byte per character (Windows-1252).
 		// Guard: nChars is a uint32; casting to int is safe on 64-bit, but we
@@ -210,7 +211,7 @@ func writePiece(wd io.ReaderAt, w io.Writer, fc uint32, compressed bool, nChars 
 		if _, err := wd.ReadAt(buf, int64(fc)); err != nil && err != io.EOF {
 			return fmt.Errorf("read compressed piece at fc=%d: %w", fc, err)
 		}
-		return writeW1252(w, buf)
+		return writeW1252(w, buf, fields)
 	}
 
 	// 2 bytes per character (UTF-16LE).
@@ -224,11 +225,11 @@ func writePiece(wd io.ReaderAt, w io.Writer, fc uint32, compressed bool, nChars 
 	if _, err := wd.ReadAt(buf, int64(fc)); err != nil && err != io.EOF {
 		return fmt.Errorf("read unicode piece at fc=%d: %w", fc, err)
 	}
-	return writeUTF16LE(w, buf)
+	return writeUTF16LE(w, buf, fields)
 }
 
 // writeW1252 decodes Windows-1252 bytes and writes filtered runes to w.
-func writeW1252(w io.Writer, b []byte) error {
+func writeW1252(w io.Writer, b []byte, fields *fieldFilter) error {
 	// Encode into a small stack buffer to reduce write syscall count.
 	var buf [256]byte
 	pos := 0
@@ -242,7 +243,7 @@ func writeW1252(w io.Writer, b []byte) error {
 	}
 
 	for _, c := range b {
-		r := filterRune(w1252Rune(c))
+		r := fields.filter(w1252Rune(c))
 		if r == 0 {
 			continue
 		}
@@ -261,7 +262,7 @@ func writeW1252(w io.Writer, b []byte) error {
 }
 
 // writeUTF16LE decodes a UTF-16LE byte slice and writes filtered runes to w.
-func writeUTF16LE(w io.Writer, b []byte) error {
+func writeUTF16LE(w io.Writer, b []byte, fields *fieldFilter) error {
 	nChars := len(b) / 2
 	u16 := make([]uint16, nChars)
 	for i := range u16 {
@@ -281,7 +282,7 @@ func writeUTF16LE(w io.Writer, b []byte) error {
 	}
 
 	for _, r := range runes {
-		r = filterRune(r)
+		r = fields.filter(r)
 		if r == 0 {
 			continue
 		}
@@ -324,7 +325,44 @@ func encodeRune(p []byte, r rune) int {
 	}
 }
 
-// ── Character filtering ───────────────────────────────────────────────────────
+// ── Field & character filtering ──────────────────────────────────────────────
+
+// fieldFilter tracks MS-DOC field nesting (U+0013 begin, U+0014 separator,
+// U+0015 end) across pieces so field instructions such as
+// `HYPERLINK "https://..."` are skipped while field results (display text)
+// are emitted.
+type fieldFilter struct {
+	stack      []bool // per-level flag: true once U+0014 separator is seen
+	instrCount int    // number of enclosing levels still in the instruction phase
+}
+
+func (f *fieldFilter) filter(r rune) rune {
+	switch r {
+	case 0x0013: // field begin
+		f.stack = append(f.stack, false)
+		f.instrCount++
+		return 0
+	case 0x0014: // field separator
+		if n := len(f.stack); n > 0 && !f.stack[n-1] {
+			f.stack[n-1] = true
+			f.instrCount--
+		}
+		return 0
+	case 0x0015: // field end
+		if n := len(f.stack); n > 0 {
+			if !f.stack[n-1] {
+				f.instrCount--
+			}
+			f.stack = f.stack[:n-1]
+		}
+		return 0
+	default:
+		if f.instrCount > 0 {
+			return 0
+		}
+		return filterRune(r)
+	}
+}
 
 // filterRune translates or drops Word-specific control characters.
 //
@@ -333,7 +371,6 @@ func encodeRune(p []byte, r rune) int {
 //	U+0004  column break                     → '\n'
 //	U+0007  table cell / row mark            → '\t'
 //	U+0009  horizontal tab                   → '\t'
-//	U+0014  field separator                  → ' '
 //	U+000A  line feed                        → '\n'
 //	U+000B  vertical tab / manual line break → '\n'
 //	U+000C  page break / section break       → '\n'
@@ -349,8 +386,9 @@ func encodeRune(p []byte, r rune) int {
 //	U+0005  annotation reference mark
 //	U+0006  footnote / endnote reference mark
 //	U+0008  drawn object / frame anchor
-//	U+0013  field begin
-//	U+0015  field end
+//	U+0013  field begin (handled by fieldFilter)
+//	U+0014  field separator (handled by fieldFilter)
+//	U+0015  field end (handled by fieldFilter)
 //	other control characters < U+0020
 func filterRune(r rune) rune {
 	switch r {
@@ -360,8 +398,6 @@ func filterRune(r rune) rune {
 		return '\t'
 	case 0x0009:
 		return '\t'
-	case 0x0014:
-		return ' '
 	case 0x000A, 0x000B, 0x000C, 0x000D:
 		return '\n'
 	default:
