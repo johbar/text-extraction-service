@@ -201,10 +201,7 @@ func (e *Extractor) ExtractRemote(w http.ResponseWriter, r *http.Request) {
 	var params RequestParams
 	q := r.URL.Query()
 	params.NoCache = q.Has("noCache") || q.Has("nocache")
-	params.Silent = q.Has("silent")
-	if r.Method == "HEAD" {
-		params.Silent = true
-	}
+	params.Silent = q.Has("silent") || r.Method == "HEAD"
 	url := q.Get("url")
 	var errMsg string
 	if !(strings.HasPrefix(url, "http://") || strings.HasPrefix(url, "https://")) {

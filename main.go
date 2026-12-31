@@ -104,10 +104,10 @@ func main() {
 		Options: httplog.Options{
 			Concise: true,
 		},
-	}), middleware.Recoverer)
+	}), middleware.Recoverer,
+		middleware.GetHead)
 	router.Post("/", extr.ExtractBody)
 	router.Get("/", extr.ExtractRemote)
-	router.Head("/", extr.ExtractRemote)
 	// FIXME: do we need this?
 	// router.GET("/debug/vars", expvar.Handler())
 
