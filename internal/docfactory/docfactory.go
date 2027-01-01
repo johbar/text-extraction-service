@@ -1,6 +1,7 @@
 package docfactory
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/dustin/go-humanize"
 	"github.com/gabriel-vasile/mimetype"
@@ -43,11 +45,15 @@ type PooledDoc struct {
 	cache.Document
 	df         *DocFactory
 	poolBuffer []byte
+	closeOnce  sync.Once
 }
 
 func (d *PooledDoc) Close() {
-	d.Document.Close()
-	d.df.pool.Put(d.poolBuffer)
+	d.closeOnce.Do(func() {
+		d.Document.Close()
+		d.df.pool.Put(d.poolBuffer)
+		d.poolBuffer = nil
+	})
 }
 
 func (d *PooledDoc) HasNewlines() bool {
@@ -95,95 +101,80 @@ func newTempFile(origin string) (*os.File, error) {
 	return f, err
 }
 
-func (df *DocFactory) saveToFs(r io.Reader, origin string) (string, error) {
+func (df *DocFactory) streamToFile(r io.Reader, origin string) (cache.Document, error) {
 	f, err := newTempFile(origin)
 	if err != nil {
-		return "", fmt.Errorf("creating temp file for origin %s: %w", origin, err)
+		return nil, fmt.Errorf("creating temp file for origin %s: %w", origin, err)
 	}
-	defer f.Close()
-	df.log.Debug("Saving file", "origin", origin, "path", f.Name())
-	_, err = io.Copy(f, r)
-	return f.Name(), err
-}
-
-// handleUnknownSize deals with HTTP chunked encoding or reading from stdin
-func (df *DocFactory) handleUnknownSize(r io.Reader, origin string) (cache.Document, error) {
-	buf, _ := df.pool.Get()
-	df.log.Debug("Reading stream of unknown size", "origin", origin, "buf", len(buf))
-	bytesRead := 0
-	n, err := io.ReadFull(r, buf[:df.MaxInMemoryBytes])
-	bytesRead += n
-	isAll := err == io.EOF || err == io.ErrUnexpectedEOF
-	isNotEvenAll := err == nil
-	df.log.Debug("Finished reading first chunk from stream of unknown size", "bytes", n, "err", err)
-	if bytesRead >= int(df.MaxInMemoryBytes) && (isNotEvenAll) {
-		// file is too large for holding it in memory
-		f, err := newTempFile(origin)
-		if err != nil {
-			return nil, fmt.Errorf("creating tempfile for origin %s: %w", origin, err)
-		}
-		df.log.Info("Saving temporary file", "origin", origin, "path", f.Name())
-
-		defer f.Close()
-		if _, err := f.Write(buf[:df.MaxInMemoryBytes]); err != nil {
-			return nil, err
-		}
-		if n, err := io.Copy(f, r); err != nil {
-			return nil, err
-		} else {
-			df.log.Debug("Finished reading remaining chunks from stream of unknown size", "bytes", n, "path", f.Name())
-		}
-		df.pool.Put(buf)
-		return df.NewFromPath(f.Name(), origin)
-	}
-	if isAll {
-		// no error, file read was smaller than buf
-		d, err := df.NewFromBytes(buf[:bytesRead], origin)
-		return &PooledDoc{d, df, buf}, err
-	}
-	return nil, err
-}
-
-func (df *DocFactory) handleMediumSize(r io.Reader, size int64, origin string) (cache.Document, error) {
-	// file is too large to handle it in-memory
-	path, err := df.saveToFs(r, origin)
-	if err != nil {
+	path := f.Name()
+	n, copyErr := io.Copy(f, r)
+	if err := errors.Join(copyErr, f.Close()); err != nil {
+		_ = os.Remove(path)
 		return nil, err
 	}
-	df.log.Info("File saved", "path", path, "origin", origin, "size", humanize.Bytes(uint64(size)))
-	return df.NewFromPath(path, origin)
-}
-
-func (df *DocFactory) handleSmallSize(r io.Reader, size int64, origin string) (cache.Document, error) {
-	buf, err := df.pool.Get()
+	df.log.Info("File saved", "path", path, "origin", origin, "size", humanize.Bytes(uint64(n)))
+	d, err := df.NewFromPath(path, origin)
 	if err != nil {
+		_ = os.Remove(path)
 		return nil, err
 	}
-
-	n, err := io.ReadFull(r, buf[:size])
-	if err != nil {
-		return nil, err
-	}
-	d, err := df.NewFromBytes(buf[:n], origin)
-	return &PooledDoc{d, df, buf}, err
+	return d, nil
 }
 
 func (df *DocFactory) NewDocFromStream(r io.Reader, size int64, origin string) (cache.Document, error) {
 	if size > int64(df.MaxFileSizeBytes) {
-		// file is too large for downloading
 		return nil, errTooLarge
-	}
-	if size < 0 {
-		return df.handleUnknownSize(r, origin)
 	}
 	if size == 0 {
 		return nil, errZeroSize
 	}
 	if size > int64(df.MaxInMemoryBytes) {
-		return df.handleMediumSize(r, size, origin)
+		return df.streamToFile(r, origin)
 	}
-	// file is small enough to handle it in-memory
-	return df.handleSmallSize(r, size, origin)
+
+	unknownSize := size < 0
+	buf, err := df.pool.Get()
+	if err != nil && !unknownSize {
+		return nil, err
+	}
+	// Get supplies a heap fallback on error. Only mappings belong in the pool.
+	// Keep ownership until a successfully parsed document takes over.
+	returnToPool := err == nil
+	defer func() {
+		if returnToPool {
+			df.pool.Put(buf)
+		}
+	}()
+
+	if unknownSize {
+		size = int64(len(buf))
+	}
+	n, err := io.ReadFull(r, buf[:size])
+	if unknownSize {
+		switch err {
+		case nil:
+			// A full buffer may be followed by more data.
+			return df.streamToFile(io.MultiReader(bytes.NewReader(buf[:n]), r), origin)
+		case io.EOF, io.ErrUnexpectedEOF:
+			err = nil
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, errZeroSize
+	}
+
+	d, err := df.NewFromBytes(buf[:n:n], origin)
+	if err != nil {
+		return nil, err
+	}
+	if !returnToPool {
+		return d, nil
+	}
+	returnToPool = false
+	return &PooledDoc{Document: d, df: df, poolBuffer: buf}, nil
 }
 
 func (df *DocFactory) NewFromBytes(data []byte, origin string) (cache.Document, error) {
@@ -211,7 +202,7 @@ func (df *DocFactory) NewFromBytes(data []byte, origin string) (cache.Document, 
 		return imageparser.NewFromBytes(data, mtype.Extension()), nil
 	}
 	// returning a part of the content in case of errors helps with debugging webservers that return 2xx with an error message in the body
-	return nil, fmt.Errorf("no suitable parser available for mimetype %s. content started with: %s", mtype.String(), string(data[:70]))
+	return nil, fmt.Errorf("no suitable parser available for mimetype %s. content started with: %s", mtype.String(), string(data[:min(len(data), 70)]))
 }
 
 func (df *DocFactory) NewFromPath(path, origin string) (cache.Document, error) {
