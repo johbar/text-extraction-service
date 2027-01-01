@@ -102,7 +102,7 @@ func (d *Document) MetadataMap() cache.DocumentMetadata {
 		"x-document-pages":    strconv.Itoa(d.pages),
 		"x-document-created":  pdfdateparser.PdfDateToIso(d.ctx.XRefTable.CreationDate),
 		"x-document-modified": pdfdateparser.PdfDateToIso(d.ctx.ModDate),
-		"x-parsed-by":         "text-extraction-service",
+		"x-parsed-by":         "pdfcpu",
 		"x-doc-type":          "pdf",
 		"x-pdf-tagged":        tagged,
 	}
