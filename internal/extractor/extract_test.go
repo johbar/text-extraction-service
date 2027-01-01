@@ -22,6 +22,15 @@ type noPDFSource struct {
 func (noPDFSource) Data() *[]byte { panic("unexpected PDF data access") }
 func (noPDFSource) Path() string  { panic("unexpected PDF path access") }
 
+func TestConstructDocReturnsStreamError(t *testing.T) {
+	conf := &config.TesConfig{PdfLibName: "native", MaxInMemoryBytes: 256, MaxFileSizeBytes: 1024, ForkThreshold: -1}
+	e := &Extractor{tesConfig: conf, df: docfactory.New(conf, nil)}
+	doc, err, skip := e.constructDoc("empty.pdf", strings.NewReader(""), 0)
+	if doc != nil || err == nil || skip {
+		t.Fatalf("expected nil document, error and false, got %T, %v, %v", doc, err, skip)
+	}
+}
+
 func TestWriteTextOrRunOcr(t *testing.T) {
 	t.Setenv("TES_OCR_ENABLED", "true")
 	if !tesswrap.Initialized {

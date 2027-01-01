@@ -250,7 +250,10 @@ func (e *Extractor) constructDoc(url string, r io.Reader, contentLength int64) (
 		d, err = e.df.NewDocFromStream(r, contentLength, url)
 		// our PDFium impl also forks a new process when the lib is in use already
 	}
-	return d, err, !d.HasNewlines()
+	if err != nil {
+		return nil, err, false
+	}
+	return d, nil, !d.HasNewlines()
 }
 
 func addHttpHeadersToMetadata(doc cache.Document, response *http.Response) cache.DocumentMetadata {
