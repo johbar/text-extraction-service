@@ -106,6 +106,18 @@ func TestParserIndirectRef(t *testing.T) {
 	}
 }
 
+func TestParserIntegerLookahead(t *testing.T) {
+	// Each leading integer forces the parser to push two tokens back.
+	// The last pair must still be recognized as an indirect reference.
+	p := NewParser([]byte("10 20 30 4 R /Next"), 0, nil)
+	for i, want := range []Object{Integer(10), Integer(20), Ref{Num: 30, Gen: 4}, Name("Next")} {
+		got, err := p.ParseObject(false)
+		if err != nil || got != want {
+			t.Fatalf("object %d: got %v, %v, want %v", i, got, err, want)
+		}
+	}
+}
+
 func TestParserDict(t *testing.T) {
 	src := "<< /Type /Page /MediaBox [ 0 0 612 792 ] >>"
 	p := NewParser([]byte(src), 0, nil)

@@ -151,3 +151,33 @@ func TestStructureWalkCyclesAndSharedSubtrees(t *testing.T) {
 		t.Fatalf("shared subtree lost page context: %v", idx.mcidMaps)
 	}
 }
+
+func TestStructureWalkScratchIsolation(t *testing.T) {
+	d := newPoolTestDoc()
+	defer d.Close()
+	var data strings.Builder
+	add := func(n int, body string) {
+		d.xref.entries[n] = &xrefEntry{offset: int64(data.Len())}
+		fmt.Fprintf(&data, "%d 0 obj\n%s\nendobj\n", n, body)
+	}
+	// Descending to 2 can reuse the outer map of 1. The nested dictionary
+	// and the inherited page and text must survive that descent.
+	add(1, "<< /Pg 7 0 R /ActualText (parent) /K [2 0 R << /K 3 >> 4 0 R] >>")
+	add(2, "<< /K 2 /ActualText (child) >>")
+	cached := Dict{"K": Integer(4)}
+	d.objCache[4] = cached
+	add(5, "<< /Pg 8 0 R /K 5 >>")
+	d.data = []byte(data.String())
+	idx := newStructWalker(d).indexRoot(Dict{"K": Array{Ref{Num: 1}, Ref{Num: 5}}})
+	text := idx.mcidMaps[Ref{Num: 7}]
+	if len(text) != 3 || text[2] != "child" || text[3] != "parent" || text[4] != "parent" {
+		t.Fatalf("incorrect inheritance after nested walk: %v", text)
+	}
+	page := Ref{Num: 8}
+	if len(idx.order[page]) != 1 || len(idx.mcidMaps[page]) != 0 {
+		t.Fatalf("unexpected sibling order or text: %v, %v", idx.order[page], idx.mcidMaps[page])
+	}
+	if len(cached) != 1 || cached["K"] != Integer(4) {
+		t.Fatalf("cached dictionary modified: %v", cached)
+	}
+}

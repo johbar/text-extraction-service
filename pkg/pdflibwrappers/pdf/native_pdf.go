@@ -45,7 +45,7 @@ func (d *Document) MetadataMap() cache.DocumentMetadata {
 		"x-document-pages":    strconv.Itoa(d.PageCount()),
 		"x-document-created":  m.CreationDate.Format(time.RFC3339),
 		"x-document-modified": m.ModDate.Format(time.RFC3339),
-		"x-parsed-by":         "text-extraction-service-v2",
+		"x-parsed-by":         "text-extraction-service",
 		"x-doc-type":          "pdf",
 	}
 }

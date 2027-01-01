@@ -205,10 +205,11 @@ func (e *extractor) process(cs []byte) error {
 	e.csStrArena = e.csStrArena[:0]
 	e.csArrayElems = e.csArrayElems[:0]
 
-	lex := NewLexer(cs, 0)
+	// Use the same parser for inline dictionaries and subsequent tokens.
+	// Its look-ahead after >> usually contains the BDC operator itself.
+	p := NewParser(cs, 0, e.page.doc)
 	for {
-		t := lex.Next()
-		if done := e.handleCSToken(lex, t); done {
+		if done := e.handleCSToken(p, p.next()); done {
 			e.endGlyphContext()
 			if e.xobjDepth == 0 {
 				e.markStructureHyphens()
@@ -223,19 +224,7 @@ func (e *extractor) process(cs []byte) error {
 
 // handleCSToken processes a single token from the content-stream tokenizer,
 // returning true when processing should stop (EOF or a lex error).
-//
-// Factored out of process()'s main loop so the one token of look-ahead that
-// the dict-parsing fallback (see TokDictOpen below) can leave behind is fed
-// through this exact same logic instead of being silently dropped. That
-// look-ahead happens because parseDictOrStream — the general Parser's
-// dict-parsing routine, reused here for the rare inline-dict operand — peeks
-// one token past the closing '>>' to check whether a 'stream' keyword
-// follows, then ungets it if not. Since the temporary Parser used for that
-// one call is discarded immediately afterward, any token left in its look-
-// ahead buffer would otherwise vanish — which, for a BDC dict operand, is
-// the "BDC" keyword itself, silently breaking every subsequent operator
-// dispatch on the rest of the content stream.
-func (e *extractor) handleCSToken(lex *Lexer, t Token) (done bool) {
+func (e *extractor) handleCSToken(p *Parser, t Token) (done bool) {
 	switch t.Kind {
 	case TokEOF, TokError:
 		if e.inText {
@@ -260,30 +249,20 @@ func (e *extractor) handleCSToken(lex *Lexer, t Token) (done bool) {
 		e.csArgs = append(e.csArgs, csValue{kind: csName, bits: packRange(off, len(t.Bytes))})
 
 	case TokArrayOpen:
-		e.readCSArray(lex)
+		e.readCSArray(&p.lex)
 
 	case TokDictOpen:
-		// Rare (BDC's optional inline properties dict) — fall back to the
-		// general Object-based Parser for just this one operand, sharing
-		// the same underlying Lexer so its position stays in sync with our
-		// fast-path loop once it returns. Pushing the already-read
-		// TokDictOpen into a fresh look-ahead stack lets Parser.next() see
-		// it first, exactly as if the Parser itself had read it.
-		p := &Parser{lex: lex, doc: e.page.doc, ahead: []Token{t}}
-		if obj, err := p.ParseObject(false); err == nil {
+		// BDC consumes the properties before the next operator. Only reuse
+		// the map for a second operand after a tag, never while an earlier
+		// dictionary operand might still be pending.
+		var scratch Dict
+		if len(e.csArgs) == 1 && e.csArgs[0].kind == csName && len(e.csPendingDict) <= maxScratchDictEntries {
+			scratch = e.csPendingDict
+		}
+		if obj, err := p.parseDictOrStream(false, scratch); err == nil {
 			if d, ok := obj.(Dict); ok {
 				e.csPendingDict = d
 				e.csArgs = append(e.csArgs, csValue{kind: csDict})
-			}
-		}
-		// Replay any token the temporary Parser peeked-and-ungot (see the
-		// doc comment above) through this same handler before returning —
-		// otherwise it's lost the moment p goes out of scope.
-		for len(p.ahead) > 0 {
-			leftover := p.ahead[len(p.ahead)-1]
-			p.ahead = p.ahead[:len(p.ahead)-1]
-			if e.handleCSToken(lex, leftover) {
-				return true
 			}
 		}
 

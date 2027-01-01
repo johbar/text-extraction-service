@@ -39,13 +39,20 @@ func (c *structureStreams) add(s *decodedObjStream) {
 	c.bytes += size
 }
 
+// The zero value reads a complete, independently owned object. Neither
+// partial roots nor scratch dictionaries may enter the document caches.
+type structureRead struct {
+	root    bool
+	scratch Dict
+}
+
 // Structure elements are normally read once. Consult the document caches,
 // but don't populate them with every dictionary visited by the tree walk.
 func (d *Document) structureObject(obj Object) Object {
-	return d.readStructureObject(obj, false)
+	return d.readStructureObject(obj, structureRead{})
 }
 
-func (d *Document) readStructureObject(obj Object, root bool) Object {
+func (d *Document) readStructureObject(obj Object, opts structureRead) Object {
 	ref, ok := obj.(Ref)
 	if !ok {
 		return obj
@@ -79,7 +86,7 @@ func (d *Document) readStructureObject(obj Object, root bool) Object {
 			d.structureStreams.add(stream)
 			d.stmMu.Unlock()
 		}
-		o, _ := stream.object(d, e.objStmIdx, root)
+		o, _ := stream.object(d, e.objStmIdx, opts)
 		return o
 	}
 	if e.offset < 0 || e.offset >= int64(len(d.data)) {
@@ -87,10 +94,10 @@ func (d *Document) readStructureObject(obj Object, root bool) Object {
 	}
 	p := NewParser(d.data, int(e.offset), d)
 	p.skipObjectHeader()
-	return p.readStructureValue(root)
+	return p.readStructureValue(opts)
 }
 
-func (s *decodedObjStream) object(d *Document, i int, root bool) (Object, error) {
+func (s *decodedObjStream) object(d *Document, i int, opts structureRead) (Object, error) {
 	if i < 0 || i >= len(s.offsets) {
 		return Null{}, fmt.Errorf("pdf: ObjStm %d: index %d out of range", s.num, i)
 	}
@@ -99,17 +106,22 @@ func (s *decodedObjStream) object(d *Document, i int, root bool) (Object, error)
 		return nil, nil // skip corrupt entries
 	}
 	p := NewParser(s.data, offset, d)
-	return p.readStructureValue(root), nil
+	return p.readStructureValue(opts), nil
 }
 
-func (p *Parser) readStructureValue(root bool) Object {
-	if root {
+func (p *Parser) readStructureValue(opts structureRead) Object {
+	if opts.root {
 		if p.next().Kind != TokDictOpen {
 			return nil
 		}
 		return readStructureRoot(p)
 	}
-	value, err := p.ParseObject(false)
+	t := p.next()
+	if t.Kind == TokDictOpen && opts.scratch != nil {
+		value, _ := p.parseDictOrStream(false, opts.scratch)
+		return value
+	}
+	value, err := p.parseFromToken(t, false)
 	if err != nil {
 		return nil
 	}

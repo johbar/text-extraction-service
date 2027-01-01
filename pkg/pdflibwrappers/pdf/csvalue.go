@@ -44,12 +44,9 @@ const (
 //
 // csDict is a narrow exception: BDC's optional inline properties dictionary
 // (e.g. "<< /MCID 5 >> BDC") is the one content-stream operand shape that
-// doesn't fit a packed scalar or an arena range. It's rare — at most a
-// handful of times per page, never inside the per-glyph loop — so a csDict
-// value is just a marker; the actual Dict lives in the extractor's
-// csPendingDict field, populated by falling back to the general,
-// Object-based Parser for that one operand. This keeps the fast path fast
-// without needing a tagged union big enough to inline an arbitrary map.
+// doesn't fit a packed scalar or an arena range. A csDict value marks the
+// properties in csPendingDict. Dispatch consumes them before the extractor
+// reuses that map for the next marked-content sequence.
 type csValue struct {
 	kind csKind
 	bits uint64

@@ -481,7 +481,7 @@ func buildStructIndex(doc *Document) *structIndex {
 		return &structIndex{}
 	}
 	w := newStructWalker(doc)
-	root, _ := doc.readStructureObject(catalog["StructTreeRoot"], true).(Dict)
+	root, _ := doc.readStructureObject(catalog["StructTreeRoot"], structureRead{root: true}).(Dict)
 	return w.indexRoot(root)
 }
 
@@ -492,6 +492,7 @@ type structWalker struct {
 	doc       *Document
 	idx       *structIndex
 	active    map[int]bool
+	scratch   Dict
 	nodesLeft int
 	mcidsLeft int
 	textLeft  int
@@ -539,7 +540,12 @@ func (w *structWalker) walk(obj Object, inheritedPage Ref, inheritedActualText s
 		}
 		w.active[ref.Num] = true
 		defer delete(w.active, ref.Num)
-		obj = w.doc.structureObject(ref)
+		// Extract all parent fields before descending into /K. Only the
+		// outer map is reused. Cached and nested dictionaries stay intact.
+		if w.scratch == nil || len(w.scratch) > maxScratchDictEntries {
+			w.scratch = make(Dict, 8)
+		}
+		obj = w.doc.readStructureObject(ref, structureRead{scratch: w.scratch})
 	}
 
 	switch v := obj.(type) {

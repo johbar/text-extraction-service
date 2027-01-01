@@ -349,7 +349,7 @@ func (d *Document) loadCompressedObject(num int, e *xrefEntry) (Object, error) {
 	// Resolve still caches the requested object, without decoding the
 	// stream again or materializing its unrelated structure dictionaries.
 	if !ok && decoded != nil {
-		return decoded.object(d, e.objStmIdx, false)
+		return decoded.object(d, e.objStmIdx, structureRead{})
 	}
 	if !ok {
 		var err error
@@ -434,7 +434,7 @@ func (d *Document) parseObjStm(stmNum int) (*objStream, error) {
 	}
 	objects := make([]Object, len(stream.offsets))
 	for i := range stream.offsets {
-		objects[i], _ = stream.object(d, i, false)
+		objects[i], _ = stream.object(d, i, structureRead{})
 	}
 	return &objStream{nums: stream.nums, objects: objects}, nil
 }

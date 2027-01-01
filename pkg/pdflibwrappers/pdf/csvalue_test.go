@@ -156,14 +156,8 @@ func TestCSTokenizerRealNumbers(t *testing.T) {
 
 // ─── BDC dict-fallback regression tests ──────────────────────────────────────
 //
-// These specifically guard against the leftover-look-ahead bug found while
-// wiring csValue into the extractor: parseDictOrStream (reused for BDC's
-// rare inline-dict operand) peeks one token past the dict to check for a
-// following "stream" keyword, and ungets it if absent. Since that peek runs
-// inside a temporary Parser sharing the tokenizer's Lexer, the ungotten
-// token (which, for BDC, is the "BDC" keyword itself) must be replayed back
-// into the main tokenizer loop — otherwise it's silently dropped and every
-// subsequent operator dispatch on the rest of the content stream breaks.
+// Parsing a dictionary peeks one token past >> to check for a stream.
+// The content loop must consume that token (usually BDC) on the next step.
 
 func TestCSTokenizerBDCInlineDictActualText(t *testing.T) {
 	pg := buildMinimalPage()
@@ -364,5 +358,22 @@ func TestCSTokenizerKerningHeavyNoRegression(t *testing.T) {
 	got = strings.TrimSpace(got)
 	if got != "Bundes mit" {
 		t.Errorf("got %q, want %q", got, "Bundes mit")
+	}
+}
+
+func TestCSTokenizerBDCResetsInlineProperties(t *testing.T) {
+	e := newExtractor(buildMinimalPage(), nil, ExtractionOptions{})
+	cs := []byte(`
+		/Span << /ActualText (first) /MCID 7 >> BDC
+		BT /F1 12 Tf 72 700 Td (ignored) Tj ET EMC
+		/Span << /Other << /MCID 9 >> >> BDC
+		BT /F1 12 Tf 72 650 Td (second) Tj ET EMC
+	`)
+	if err := e.process(cs); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.spans) != 2 || e.spans[0].Text != "first" ||
+		e.spans[1].Text != "second" || e.spans[1].mcid != -1 {
+		t.Fatalf("unexpected marked-content spans: %+v", e.spans)
 	}
 }

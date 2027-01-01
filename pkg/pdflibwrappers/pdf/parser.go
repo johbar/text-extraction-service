@@ -5,44 +5,51 @@ import (
 	"fmt"
 )
 
-// Parser reads PDF objects from a byte slice.
-// It wraps a Lexer and holds a small look-ahead stack (max 2 tokens deep).
-// Two tokens of look-ahead are needed to disambiguate "N G R" indirect
-// references from plain integers without consuming too far ahead.
 // maxParserDepth bounds nested arrays/dictionaries. PDFs with hundreds of
 // nesting levels are not realistic; the limit prevents a small malicious
 // file from exhausting the goroutine stack.
 const maxParserDepth = 256
 
+// A single unusually large dictionary should not grow the scratch map
+// for the rest of the walk or page.
+const maxScratchDictEntries = 8
+
+// Parser reads PDF objects from a byte slice.
+// It wraps a Lexer and holds a small look-ahead stack (max 2 tokens deep).
+// Two tokens of look-ahead are needed to disambiguate "N G R" indirect
+// references from plain integers without consuming too far ahead.
 type Parser struct {
-	lex *Lexer
+	lex Lexer
 	// doc is used to resolve indirect references during parsing.
 	// It may be nil during bootstrap (xref parsing).
-	doc   *Document
-	ahead []Token // LIFO: unget pushes, next pops from the end
-	depth int
+	doc    *Document
+	ahead  [2]Token
+	nAhead int
+	depth  int
 }
 
 // NewParser creates a Parser starting at byte offset pos within src.
 func NewParser(src []byte, pos int, doc *Document) *Parser {
-	return &Parser{lex: NewLexer(src, pos), doc: doc, ahead: make([]Token, 0, 2)}
+	return &Parser{lex: Lexer{src: src, pos: pos}, doc: doc}
 }
 
 // Pos returns the current read position in the source slice.
 func (p *Parser) Pos() int { return p.lex.Pos() }
 
 func (p *Parser) next() Token {
-	if n := len(p.ahead); n > 0 {
-		t := p.ahead[n-1]
-		p.ahead = p.ahead[:n-1]
-		return t
+	if p.nAhead > 0 {
+		p.nAhead--
+		return p.ahead[p.nAhead]
 	}
 	return p.lex.Next()
 }
 
 // unget pushes t back onto the look-ahead stack.
 // At most 2 tokens may be unget at one time.
-func (p *Parser) unget(t Token) { p.ahead = append(p.ahead, t) }
+func (p *Parser) unget(t Token) {
+	p.ahead[p.nAhead] = t
+	p.nAhead++
+}
 
 // ParseObject parses the next PDF object.
 // If resolve is true, Ref values are immediately dereferenced via p.doc.
@@ -84,7 +91,7 @@ func (p *Parser) parseFromToken(t Token, resolve bool) (Object, error) {
 		return p.parseArray(resolve)
 
 	case TokDictOpen:
-		return p.parseDictOrStream(resolve)
+		return p.parseDictOrStream(resolve, nil)
 
 	case TokInteger:
 		// Could be the start of an indirect reference: N G R
@@ -143,8 +150,10 @@ func (p *Parser) parseArray(resolve bool) (Array, error) {
 	}
 }
 
-func (p *Parser) parseDictOrStream(resolve bool) (Object, error) {
-	d, err := p.parseDict(resolve)
+// Only callers that consume the dictionary immediately can supply scratch.
+// Nested values always go through ParseObject with independent storage.
+func (p *Parser) parseDictOrStream(resolve bool, scratch Dict) (Object, error) {
+	d, err := p.parseDict(resolve, scratch)
 	if err != nil {
 		return nil, err
 	}
@@ -241,14 +250,18 @@ func (p *Parser) findEndStream(src []byte, from int) int {
 	return end
 }
 
-func (p *Parser) parseDict(resolve bool) (Dict, error) {
+func (p *Parser) parseDict(resolve bool, d Dict) (Dict, error) {
 	p.depth++
 	defer func() { p.depth-- }()
 	if p.depth > maxParserDepth {
 		return nil, fmt.Errorf("pdf/parser: nesting deeper than %d levels", maxParserDepth)
 	}
 
-	d := make(Dict, 8) // most dicts are small
+	if d == nil {
+		d = make(Dict, 8)
+	} else {
+		clear(d)
+	}
 	for {
 		t := p.next()
 		if t.Kind == TokDictClose || t.Kind == TokEOF {

@@ -216,7 +216,7 @@ func (d *Document) parseXRefTable(offset int64) error {
 	}
 
 	// Parse trailer dictionary.
-	p := &Parser{lex: lex, doc: nil}
+	p := &Parser{lex: *lex}
 	obj, err := p.ParseObject(false)
 	if err != nil {
 		return fmt.Errorf("pdf/xref: trailer parse: %w", err)
