@@ -624,17 +624,16 @@ func (d *Document) IsEncrypted() bool {
 	return ok
 }
 
-// PDFVersion returns the version string from the file header (e.g. "1.7").
+// PDFVersion returns the version from the file header (e.g. "1.7"),
+// or an empty string if the header is missing or malformed.
 func (d *Document) PDFVersion() string {
-	if len(d.data) < 8 {
+	if len(d.data) < 8 || !bytes.HasPrefix(d.data, []byte("%PDF-")) {
 		return ""
 	}
-	if !bytes.HasPrefix(d.data, []byte("%PDF-")) {
+	// Only expose the version token, even if the first line has no newline.
+	v := d.data[5:8]
+	if !isDigit(v[0]) || v[1] != '.' || !isDigit(v[2]) || (len(d.data) > 8 && !isWS(d.data[8])) {
 		return ""
 	}
-	end := 5
-	for end < len(d.data) && d.data[end] != '\r' && d.data[end] != '\n' {
-		end++
-	}
-	return string(d.data[5:end])
+	return string(v)
 }

@@ -163,6 +163,40 @@ func buildDocWithInfo(info Dict) *Document {
 	return d
 }
 
+func TestMetadataPDFVersion(t *testing.T) {
+	for _, tc := range []struct {
+		header, want string
+	}{
+		{"%PDF-1.4\n", "1.4"},
+		{"%PDF-1.7\r", "1.7"},
+		{"%PDF-2.0\n", "2.0"},
+		{"%PDF-1.70", ""},
+		{"%PDF-bad\n", ""},
+		{"%XXX-1.4\n", ""},
+	} {
+		t.Run(tc.header[:8], func(t *testing.T) {
+			data := buildMinimalPDF(t, "Body")
+			copy(data, tc.header)
+			d, err := OpenBytes(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			if got := d.Metadata().PDFVersion; got != tc.want {
+				t.Errorf("PDFVersion = %q, want %q", got, tc.want)
+			}
+			got, ok := d.MetadataMap()["x-document-version"]
+			if tc.want == "" {
+				if ok {
+					t.Errorf("unexpected version header %q", got)
+				}
+			} else if got != "PDF-"+tc.want {
+				t.Errorf("version header = %q, want PDF-%s", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestMetadataAllStandardFields(t *testing.T) {
 	d := buildDocWithInfo(Dict{
 		Name("Title"):        String("Annual Report"),

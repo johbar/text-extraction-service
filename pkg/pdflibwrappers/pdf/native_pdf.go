@@ -48,6 +48,9 @@ func (d *Document) MetadataMap() cache.DocumentMetadata {
 		"x-parsed-by":         "text-extraction-service",
 		"x-doc-type":          "pdf",
 	}
+	if m.PDFVersion != "" {
+		fields["x-document-version"] = "PDF-" + m.PDFVersion
+	}
 	if m.PDFUAPart > 0 {
 		fields["x-document-pdfua-part"] = strconv.Itoa(m.PDFUAPart)
 	}

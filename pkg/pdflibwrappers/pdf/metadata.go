@@ -6,8 +6,8 @@ import (
 	"time"
 )
 
-// Metadata combines the PDF/UA claim from the catalog's XMP stream with
-// standard entries from the Document Information Dictionary (§14.3.3).
+// Metadata combines the PDF header version, the PDF/UA claim from the catalog's
+// XMP stream and the Document Information Dictionary (§14.3.3).
 // String fields are decoded to UTF-8. Missing entries have zero values.
 //
 // /Trapped is deliberately not exposed here: it is a prepress/printing
@@ -18,6 +18,8 @@ import (
 // this struct's plain-string shape. Callers who need it can still read it
 // directly from Document.Info().
 type Metadata struct {
+	// PDFVersion is the file header version without the "PDF-" prefix.
+	PDFVersion string
 	// PDFUAPart is the declared ISO 14289 part, or zero if unknown.
 	// This is a self-declaration. No conformance checks are performed.
 	PDFUAPart int
@@ -61,11 +63,11 @@ var infoStandardKeys = map[Name]bool{
 	"Trapped": true,
 }
 
-// Metadata reads the Info dictionary and the document's PDF/UA claim independently.
+// Metadata reads the header, Info dictionary and PDF/UA claim independently.
 func (d *Document) Metadata() Metadata {
 	info := d.Info()
 
-	m := Metadata{PDFUAPart: d.PDFUAPart()}
+	m := Metadata{PDFVersion: d.PDFVersion(), PDFUAPart: d.PDFUAPart()}
 	m.Title = d.infoString(info, "Title")
 	m.Author = d.infoString(info, "Author")
 	m.Subject = d.infoString(info, "Subject")
