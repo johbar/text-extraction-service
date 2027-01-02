@@ -6,8 +6,8 @@ import (
 	"time"
 )
 
-// Metadata combines the PDF header version, the PDF/UA claim from the catalog's
-// XMP stream and the Document Information Dictionary (§14.3.3).
+// Metadata combines the PDF header version, catalog XMP metadata and the
+// Document Information Dictionary (§14.3.3).
 // String fields are decoded to UTF-8. Missing entries have zero values.
 //
 // /Trapped is deliberately not exposed here: it is a prepress/printing
@@ -30,24 +30,16 @@ type Metadata struct {
 	// are included; other value types are silently omitted. Nil if there
 	// are no such entries.
 	Custom map[string]string
-	// CreationDate and ModDate are parsed from the PDF date format
-	// (D:YYYYMMDDHHmmSSOHH'mm', spec §7.9.4). They are the zero time.Time
-	// if the corresponding Info entry is absent, or present but unparseable
-	// — check RawCreationDate/RawModDate to see the original string in
-	// either case, or use the CreationDate/ModDate value's IsZero() to
-	// detect absence.
+	// CreationDate and ModDate use XMP dates with a fallback to PDF dates
+	// from /Info. They are zero if neither source provides a usable date.
 	CreationDate time.Time
 	ModDate      time.Time
 	Author       string
 	Creator      string // the application that created the original (pre-PDF) document
 	Keywords     string
 	Producer     string // the application that converted the document to PDF
-	// RawCreationDate and RawModDate preserve the original, undecoded PDF
-	// date strings verbatim (empty if the entry was absent). Useful for
-	// diagnostics: real-world PDFs frequently have malformed date strings
-	// (missing components, missing quotes around the timezone minutes,
-	// missing "D:" prefix) that parsePDFDate tolerates on a best-effort
-	// basis but may still fail to parse entirely.
+	// RawCreationDate and RawModDate preserve the original /Info date
+	// strings even when XMP supplies the parsed dates.
 	RawCreationDate string
 	RawModDate      string
 	Subject         string
@@ -63,25 +55,34 @@ var infoStandardKeys = map[Name]bool{
 	"Trapped": true,
 }
 
-// Metadata reads the header, Info dictionary and PDF/UA claim independently.
+// Metadata prefers each nonblank XMP field and falls back to /Info for
+// missing or unusable values, regardless of the PDF version.
 func (d *Document) Metadata() Metadata {
+	m := *d.xmpMetadata()
+	m.PDFVersion = d.PDFVersion()
 	info := d.Info()
-
-	m := Metadata{PDFVersion: d.PDFVersion(), PDFUAPart: d.PDFUAPart()}
-	m.Title = d.infoString(info, "Title")
-	m.Author = d.infoString(info, "Author")
-	m.Subject = d.infoString(info, "Subject")
-	m.Keywords = d.infoString(info, "Keywords")
-	m.Creator = d.infoString(info, "Creator")
-	m.Producer = d.infoString(info, "Producer")
+	if info == nil {
+		return m
+	}
+	fallback := func(field *string, key Name) {
+		if *field == "" {
+			*field = d.infoString(info, key)
+		}
+	}
+	fallback(&m.Title, "Title")
+	fallback(&m.Author, "Author")
+	fallback(&m.Subject, "Subject")
+	fallback(&m.Keywords, "Keywords")
+	fallback(&m.Creator, "Creator")
+	fallback(&m.Producer, "Producer")
 
 	m.RawCreationDate = d.infoString(info, "CreationDate")
 	m.RawModDate = d.infoString(info, "ModDate")
-	if t, ok := parsePDFDate(m.RawCreationDate); ok {
-		m.CreationDate = t
+	if m.CreationDate.IsZero() {
+		m.CreationDate, _ = parsePDFDate(m.RawCreationDate)
 	}
-	if t, ok := parsePDFDate(m.RawModDate); ok {
-		m.ModDate = t
+	if m.ModDate.IsZero() {
+		m.ModDate, _ = parsePDFDate(m.RawModDate)
 	}
 
 	for k := range info {

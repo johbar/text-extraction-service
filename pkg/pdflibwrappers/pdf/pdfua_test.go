@@ -34,7 +34,7 @@ func TestXMPPDFUAPart(t *testing.T) {
 		{"invalid", xmpStart + ` ua:part="1x">` + xmpEnd, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := xmpPDFUAPart([]byte(tc.xml)); got != tc.want {
+			if got := parseXMP([]byte(tc.xml)).PDFUAPart; got != tc.want {
 				t.Fatalf("got part %d, want %d", got, tc.want)
 			}
 		})
@@ -46,7 +46,7 @@ func TestPDFUACompressedMetadata(t *testing.T) {
 	defer d.Close()
 	var buf bytes.Buffer
 	w := zlib.NewWriter(&buf)
-	if _, err := w.Write([]byte(ua1XMP)); err != nil {
+	if _, err := w.Write([]byte(metadataStart + ` ua:part="1" d:title="XMP">` + xmpEnd)); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.Close(); err != nil {
@@ -58,7 +58,7 @@ func TestPDFUACompressedMetadata(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			if m := d.Metadata(); m.PDFUAPart != 1 || m.Title != "PDF/UA-2" {
+			if m := d.Metadata(); m.PDFUAPart != 1 || m.Title != "XMP" {
 				t.Errorf("unexpected metadata %+v", m)
 			}
 		})

@@ -34,6 +34,28 @@ It reads each 20-byte row when the object is requested. Other subsections
 and cross-reference streams use a map. Newer revisions take precedence in
 both cases, including entries that mark older objects as free.
 
+### Document metadata
+
+`Document.Metadata()` prefers XMP for each field independently, regardless
+of PDF version or modification timestamps. Missing or blank values and
+unparseable dates fall back to the corresponding `/Info` entries. The
+reader parses the catalog XMP stream once per document, including the PDF/UA
+claim. If the packet cannot be read, all standard fields use `/Info`.
+
+| Metadata field | XMP property |
+| --- | --- |
+| Title, Subject | `dc:title`, `dc:description` |
+| Author | `dc:creator` |
+| Keywords, Producer | `pdf:Keywords`, `pdf:Producer` |
+| Creator | `xmp:CreatorTool` |
+| CreationDate, ModDate | `xmp:CreateDate`, `xmp:ModifyDate` |
+
+For localized titles and descriptions, the reader selects `x-default` or
+the first nonblank alternative. It joins authors in sequence order with
+`; `. Dates without a time zone use UTC. `RawCreationDate`, `RawModDate` and
+`Custom` always come from `/Info`. `Document.Info()` exposes the original
+dictionary. `MetadataMap()` flattens line breaks for HTTP headers.
+
 ### PDF/UA and automatic artifact filtering
 
 `Document.PDFUAPart()` and `Metadata.PDFUAPart` expose the positive ISO 14289

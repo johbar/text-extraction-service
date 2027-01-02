@@ -3,6 +3,7 @@ package pdf
 import (
 	"io"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/johbar/text-extraction-service/v4/internal/cache"
@@ -33,15 +34,25 @@ func (d *Document) Data() *[]byte {
 
 func (d *Document) HasNewlines() bool { return true }
 
+// Keep multiline values in Metadata but emit single-line HTTP headers.
+var headerLineBreaks = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+
+func metadataHeader(s string) string {
+	if !strings.ContainsAny(s, "\r\n") {
+		return s
+	}
+	return headerLineBreaks.Replace(s)
+}
+
 func (d *Document) MetadataMap() cache.DocumentMetadata {
 	m := d.Metadata()
 	fields := cache.DocumentMetadata{
-		"x-document-author":   m.Author,
-		"x-document-creator":  m.Creator,
-		"x-document-title":    m.Title,
-		"x-document-subject":  m.Subject,
-		"x-document-producer": m.Producer,
-		"x-document-keywords": m.Keywords,
+		"x-document-author":   metadataHeader(m.Author),
+		"x-document-creator":  metadataHeader(m.Creator),
+		"x-document-title":    metadataHeader(m.Title),
+		"x-document-subject":  metadataHeader(m.Subject),
+		"x-document-producer": metadataHeader(m.Producer),
+		"x-document-keywords": metadataHeader(m.Keywords),
 		"x-document-pages":    strconv.Itoa(d.PageCount()),
 		"x-document-created":  m.CreationDate.Format(time.RFC3339),
 		"x-document-modified": m.ModDate.Format(time.RFC3339),
