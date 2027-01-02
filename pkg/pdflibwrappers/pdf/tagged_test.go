@@ -128,6 +128,11 @@ func TestPDFDocEncodingSpot(t *testing.T) {
 		b    byte
 		want rune
 	}{
+		{0x09, '\t'},
+		{0x0A, '\n'},
+		{0x0D, '\r'},
+		{0x1A, 0x02C6},
+		{0x1D, 0x02DB},
 		{0x41, 'A'},
 		{0x80, 0x2022}, // bullet
 		{0x84, 0x2014}, // em dash
