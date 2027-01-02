@@ -19,7 +19,7 @@ import (
 // marked-content sequence. The value is the artifact's /Type property
 // ("Pagination", "Layout", "Page", "Background") or the empty string for
 // untyped artifacts. Artifact spans are only present when explicitly
-// requested via ExtractionOptions.IncludeArtifactTypes.
+// allowed by the extraction options.
 type TextSpan struct {
 	Text         string
 	FontName     Name
@@ -578,7 +578,7 @@ func (e *extractor) showString(data []byte) {
 
 	// Capture the start position for the innermost ActualText frame (not
 	// artifact frames — those emit nothing at EMC time).
-	if e.mc.insideActualText() {
+	if suppressed && !e.mc.suppressesArtifact(e.opts) {
 		x, y := e.textOrigin()
 		e.mc.captureStart(x, y)
 	}
@@ -741,6 +741,9 @@ func (e *extractor) invalidateDeviceFontSize() {
 // ─── XObject (Form) recursion ─────────────────────────────────────────────────
 
 func (e *extractor) doXObject(name Name) {
+	if e.mc.suppressesArtifact(e.opts) {
+		return
+	}
 	st, err := e.page.XObject(name)
 	if err != nil || st == nil {
 		return

@@ -72,7 +72,7 @@ func (s *mcStack) pop() (mcFrame, bool) {
 // suppressGlyphs reports whether glyph output from a text-showing operator
 // should be discarded. This is true in two distinct situations:
 //
-//  1. The innermost enclosing frame is an /Artifact whose type is not
+//  1. An enclosing frame is an /Artifact whose type is not
 //     permitted by opts. The text matrix is still advanced so that subsequent
 //     unsuppressed text lands in the correct position.
 //
@@ -82,11 +82,14 @@ func (s *mcStack) pop() (mcFrame, bool) {
 // These two cases are intentionally kept separate — artifact suppression is
 // caller-configurable, ActualText glyph suppression is always active.
 func (s *mcStack) suppressGlyphs(opts ExtractionOptions) bool {
+	return s.suppressesArtifact(opts) || s.insideActualText()
+}
+
+// Replacement text and Form XObjects can emit text outside the ordinary
+// glyph path, so they also need to respect enclosing artifact filters.
+func (s *mcStack) suppressesArtifact(opts ExtractionOptions) bool {
 	for i := range s.frames {
 		if s.frames[i].isArtifact && !artifactAllowed(s.frames[i].artifactType, opts) {
-			return true
-		}
-		if s.frames[i].hasActualText {
 			return true
 		}
 	}

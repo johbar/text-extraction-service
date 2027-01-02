@@ -34,6 +34,29 @@ It reads each 20-byte row when the object is requested. Other subsections
 and cross-reference streams use a map. Newer revisions take precedence in
 both cases, including entries that mark older objects as free.
 
+### PDF/UA and automatic artifact filtering
+
+`Document.PDFUAPart()` and `Metadata.PDFUAPart` expose the positive ISO 14289
+part number declared in the catalog's XMP metadata. Zero means no unambiguous
+claim was readable. `Document.ClaimsPDFUA()` is the corresponding boolean.
+The reader checks the namespace of `pdfuaid:part` in RDF attributes and
+elements. It does no conformance validation. Unreadable, conflicting or
+oversized packets (over 8 MiB encoded or decoded) yield zero. The result is
+cached once per document.
+
+`Document.Text` and `Document.StreamText` exclude all marked artifacts when
+`Document.ClaimsPDFUA()` is true and include them otherwise. Filtering covers
+nested replacement text and Form XObjects.
+
+The page methods ignore the declaration and exclude all artifacts by default.
+Use `ExtractionOptions.IncludeArtifactTypes` to choose which types to include.
+
+```go
+text, err := page.ExtractString(pdf.ExtractionOptions{
+    IncludeArtifactTypes: []pdf.Name{pdf.ArtifactTypePagination},
+})
+```
+
 ## 1. Interpret the page
 
 [page.go](page.go) decodes the page's content streams and concatenates them
@@ -76,7 +99,7 @@ Marked content can override this decoding. [tagged.go](tagged.go) tracks
 nested `BMC` and `BDC` sequences until their matching `EMC`. A marked-content
 identifier (MCID) links a sequence to the document's logical structure.
 
-- **Artifacts.** By default the extractor suppresses all `/Artifact` text.
+- **Artifacts.** Page extraction suppresses `/Artifact` text by default.
   Use `ExtractionOptions.IncludeArtifactTypes` to retain selected types, or
   `AllArtifactTypes` to retain all of them. Untagged headers and footers can
   still appear.

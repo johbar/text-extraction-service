@@ -6,15 +6,9 @@ import (
 	"time"
 )
 
-// Metadata holds the standard entries of a PDF's Document Information
-// Dictionary (PDF spec §14.3.3) — the simple key-value metadata format, as
-// opposed to XMP (XML) metadata streams, which this library does not parse.
-//
-// All string fields are decoded from the PDF's string encoding (PDFDocEncoding
-// or UTF-16BE, per pdfStringToUnicode) into plain UTF-8 Go strings. Absent
-// fields are the empty string, never an error — a missing or malformed Info
-// dictionary produces a zero Metadata, not a failure, consistent with the
-// rest of this library's tolerance for non-conformant real-world PDFs.
+// Metadata combines the PDF/UA claim from the catalog's XMP stream with
+// standard entries from the Document Information Dictionary (§14.3.3).
+// String fields are decoded to UTF-8. Missing entries have zero values.
 //
 // /Trapped is deliberately not exposed here: it is a prepress/printing
 // production-workflow flag (whether trap regions have been applied to
@@ -24,8 +18,11 @@ import (
 // this struct's plain-string shape. Callers who need it can still read it
 // directly from Document.Info().
 type Metadata struct {
-	// Custom holds any Info dictionary entries outside the standard set
-	// above — some producers add proprietary keys (e.g. "SourceModified",
+	// PDFUAPart is the declared ISO 14289 part, or zero if unknown.
+	// This is a self-declaration. No conformance checks are performed.
+	PDFUAPart int
+	// Custom holds any Info dictionary entries outside the standard set.
+	// Some producers add proprietary keys (e.g. "SourceModified",
 	// company/product identifiers). Keyed by the PDF Name without its
 	// leading slash. Only string-like values (PDF String or Name objects)
 	// are included; other value types are silently omitted. Nil if there
@@ -64,13 +61,11 @@ var infoStandardKeys = map[Name]bool{
 	"Trapped": true,
 }
 
-// Metadata returns the document's standard metadata fields, decoded from the
-// Info dictionary. Returns the zero Metadata (all fields empty/zero, Custom
-// nil) if the document has no Info dictionary at all.
+// Metadata reads the Info dictionary and the document's PDF/UA claim independently.
 func (d *Document) Metadata() Metadata {
 	info := d.Info()
 
-	var m Metadata
+	m := Metadata{PDFUAPart: d.PDFUAPart()}
 	m.Title = d.infoString(info, "Title")
 	m.Author = d.infoString(info, "Author")
 	m.Subject = d.infoString(info, "Subject")

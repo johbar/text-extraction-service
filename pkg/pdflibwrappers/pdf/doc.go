@@ -38,6 +38,8 @@ type Document struct {
 	// Page tree — built once on first Page() call.
 	ptOnce          sync.Once
 	structIndexOnce sync.Once
+	pdfUAOnce       sync.Once
+	pdfUAPart       int
 	// ObjStm (compressed object stream) cache.
 	stmMu    sync.Mutex
 	ownsMmap bool // true if data came from syscall.Mmap and must be Munmap'd on Close

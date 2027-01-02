@@ -16,6 +16,12 @@ import (
 func buildMinimalPDF(t *testing.T, text string) []byte {
 	t.Helper()
 
+	content := fmt.Sprintf("BT /F1 12 Tf 20 100 Td (%s) Tj ET", text)
+	return buildPDFWithXMP(t, content, "")
+}
+
+func buildPDFWithXMP(t *testing.T, content, xmp string) []byte {
+	t.Helper()
 	var buf strings.Builder
 	offsets := make([]int, 0, 6)
 
@@ -26,15 +32,20 @@ func buildMinimalPDF(t *testing.T, text string) []byte {
 
 	buf.WriteString("%PDF-1.4\n")
 
-	writeObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	metadata := ""
+	if xmp != "" {
+		metadata = "/Metadata 6 0 R "
+	}
+	writeObj(1, "<< /Type /Catalog /Pages 2 0 R "+metadata+">>")
 	writeObj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
 	writeObj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] "+
 		"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>")
 	writeObj(4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
 
-	content := fmt.Sprintf("BT /F1 12 Tf 20 100 Td (%s) Tj ET", text)
-	offsets = append(offsets, buf.Len())
-	fmt.Fprintf(&buf, "5 0 obj\n<< /Length %d >>\nstream\n%s\nendstream\nendobj\n", len(content), content)
+	writeObj(5, fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(content), content))
+	if xmp != "" {
+		writeObj(6, fmt.Sprintf("<< /Type /Metadata /Subtype /XML /Length %d >>\nstream\n%s\nendstream", len(xmp), xmp))
+	}
 
 	xrefOffset := buf.Len()
 	fmt.Fprintf(&buf, "xref\n0 %d\n", len(offsets)+1)

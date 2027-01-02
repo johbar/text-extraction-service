@@ -35,7 +35,7 @@ func (d *Document) HasNewlines() bool { return true }
 
 func (d *Document) MetadataMap() cache.DocumentMetadata {
 	m := d.Metadata()
-	return map[string]string{
+	fields := cache.DocumentMetadata{
 		"x-document-author":   m.Author,
 		"x-document-creator":  m.Creator,
 		"x-document-title":    m.Title,
@@ -48,6 +48,19 @@ func (d *Document) MetadataMap() cache.DocumentMetadata {
 		"x-parsed-by":         "text-extraction-service",
 		"x-doc-type":          "pdf",
 	}
+	if m.PDFUAPart > 0 {
+		fields["x-document-pdfua-part"] = strconv.Itoa(m.PDFUAPart)
+	}
+	return fields
+}
+
+// Use the document's PDF/UA declaration to decide whether to trust artifact
+// tags. Without a declaration, keep potentially meaningful marked text.
+func (d *Document) textOptions() ExtractionOptions {
+	if d.ClaimsPDFUA() {
+		return ExtractionOptions{}
+	}
+	return ExtractionOptions{IncludeArtifactTypes: AllArtifactTypes}
 }
 
 func (d *Document) Text(i int) (string, bool) {
@@ -56,7 +69,7 @@ func (d *Document) Text(i int) (string, bool) {
 		return "", false
 	}
 	defer p.Close()
-	txt, err := p.ExtractString(ExtractionOptions{IncludeArtifactTypes: AllArtifactTypes})
+	txt, err := p.ExtractString(d.textOptions())
 	if err != nil {
 		return "", p.HasImages()
 	}
@@ -69,7 +82,7 @@ func (d *Document) StreamText(w io.Writer) error {
 		if err != nil {
 			return err
 		}
-		_, err = page.WriteText(w)
+		_, err = page.WriteText(w, d.textOptions())
 		if err == nil {
 			_, err = w.Write([]byte("\n"))
 		}
